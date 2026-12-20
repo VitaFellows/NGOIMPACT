@@ -1,6 +1,6 @@
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -21,7 +21,9 @@ from app.models import (
     EligibilityResult,
     FitScore,
     Shortlist,
+    VerificationStatus,
 )
+from app.ratelimit import limiter
 from app.schemas import (
     OpportunityIn,
     OpportunityOut,
@@ -36,6 +38,89 @@ router = APIRouter(prefix="/csr/opportunities", tags=["csr-opportunities"])
 
 MANAGE = frozenset({Role.OWNER, Role.ADMIN})
 
+# A ranking run walks every NGO on the platform and may make a model call, so it is
+# throttled: once per opportunity per window, and a few runs per CSR organisation per
+# window across all its opportunities (so creating more opportunities does not help).
+FIT_SCORE_WINDOW_SECONDS = 600
+FIT_SCORE_RUNS_PER_ORG = 5
+
+
+def csr_verification_blockers(org: Organization) -> list[str]:
+    """Why this organisation may not yet act as a funder. Empty means it may.
+
+    The same rule as the NGO gates (app.domain.profile.publish_blockers): the platform
+    verifies an organisation before it can act towards others. A self-created CSR org
+    must not publish opportunities to every NGO, shortlist them, or commit funds.
+    """
+    blockers: list[str] = []
+    if org.org_type is not OrgType.CSR:
+        blockers.append("Only CSR organizations can do this")
+    if org.verification_status is not VerificationStatus.APPROVED:
+        blockers.append("The organization must be verified by Imparency before it can publish opportunities, shortlist NGOs or approve proposals")
+    return blockers
+
+
+def require_verified_csr(db: Session, org_id: str, action: str) -> Organization:
+    """Refuse with 409 and the list of blockers unless the CSR organisation is verified.
+    Call after require_membership. `action` completes "cannot ... yet", e.g. "publish opportunities"."""
+    org = db.get(Organization, org_id)
+    if org is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Organization not found")
+    blockers = csr_verification_blockers(org)
+    if blockers:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, {"message": f"This organization cannot {action} yet", "blockers": blockers}
+        )
+    return org
+
+
+def _csr_org_for_new_opportunity(db: Session, user: User, org_id: str | None) -> Organization:
+    """The CSR organisation a new opportunity belongs to.
+
+    Named explicitly when the caller manages more than one. Never "the first CSR org
+    this user belongs to": anyone can add any user to their organisation, so an
+    unordered pick could file a manager's draft under someone else's organisation.
+    Without org_id, only organisations the caller manages count, and it must be one.
+    """
+    if org_id is not None:
+        require_membership(db, user, org_id, allowed_roles=MANAGE)
+        org = db.get(Organization, org_id)
+        if org is None or org.org_type is not OrgType.CSR:
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Opportunities belong to a CSR organization")
+        return org
+
+    rows = db.execute(
+        select(Organization, Membership.role)
+        .join(Membership, Membership.org_id == Organization.id)
+        .where(Membership.user_id == user.id, Organization.org_type == OrgType.CSR)
+        .order_by(Organization.created_at, Organization.id)
+    ).all()
+    managed = [org for org, role in rows if role in MANAGE]
+    if not rows:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "User must be a member of a CSR organization")
+    if not managed:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Your role does not permit this action")
+    if len(managed) > 1:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "You manage more than one CSR organization. Say which one with org_id.",
+        )
+    return managed[0]
+
+
+def _throttle_fit_scores(opp: Opportunity, *, per_opportunity: bool) -> None:
+    checks = [("fit_scores_org", opp.org_id, FIT_SCORE_RUNS_PER_ORG)]
+    if per_opportunity:
+        checks.insert(0, ("fit_scores_opportunity", opp.id, 1))
+    for bucket, key, limit in checks:
+        allowed, retry_after = limiter.hit(bucket, key, limit, FIT_SCORE_WINDOW_SECONDS)
+        if not allowed:
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                "Rankings were refreshed recently. Please wait a few minutes before refreshing again.",
+                headers={"Retry-After": str(int(retry_after) + 1)},
+            )
+
 
 @router.post("", response_model=OpportunityOut, status_code=status.HTTP_201_CREATED)
 def create_opportunity(
@@ -43,16 +128,9 @@ def create_opportunity(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> OpportunityOut:
-    # Get user's CSR org
-    org = db.scalar(
-        select(Organization)
-        .join(Membership)
-        .where(Membership.user_id == user.id, Organization.org_type == OrgType.CSR)
-    )
-    if org is None:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "User must be a member of a CSR organization")
-
-    require_membership(db, user, org.id, allowed_roles=MANAGE)
+    """Create a draft. Drafts are private to the CSR organisation; publishing needs the
+    organisation to be verified (see publish_opportunity)."""
+    org = _csr_org_for_new_opportunity(db, user, payload.org_id)
 
     opp = Opportunity(
         org_id=org.id,
@@ -199,6 +277,7 @@ def create_shortlist(
     if opp is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Opportunity not found")
     require_membership(db, user, opp.org_id, allowed_roles=MANAGE)
+    require_verified_csr(db, opp.org_id, "shortlist NGOs")
 
     shortlist = create_shortlist_revision(db, opp, payload.ngo_ids, user.id, action="shortlist.created")
     db.commit()
@@ -220,6 +299,7 @@ def publish_opportunity(opp_id: str, user: User = Depends(get_current_user), db:
     if opp is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Opportunity not found")
     require_membership(db, user, opp.org_id, allowed_roles=MANAGE)
+    require_verified_csr(db, opp.org_id, "publish opportunities")
 
     if opp.status == "PUBLISHED":
         return _opportunity_out(opp)
@@ -318,7 +398,9 @@ def get_fit_scores(opp_id: str, user: User = Depends(get_current_user), db: Sess
 
     Computes on first request and caches the result, because nothing else in the system
     triggers a ranking run. Use POST /fit-scores/compute to force a refresh after NGO
-    profiles or document approvals have changed.
+    profiles or document approvals have changed. A run that found no eligible NGO is
+    cached too (its eligibility rows record that), so reading an empty ranking does not
+    re-run it every time.
     """
     opp = db.get(Opportunity, opp_id)
     if opp is None:
@@ -330,8 +412,14 @@ def get_fit_scores(opp_id: str, user: User = Depends(get_current_user), db: Sess
         .where(FitScore.opportunity_id == opp_id)
         .order_by(FitScore.score.desc())
     ).all()
+    already_ranked = scores or db.scalar(
+        select(EligibilityResult.id).where(EligibilityResult.opportunity_id == opp_id).limit(1)
+    )
 
-    if not scores:
+    if not already_ranked:
+        # Counts against the organisation's runs, not the per-opportunity refresh, so the
+        # first refresh after a first look is still allowed.
+        _throttle_fit_scores(opp, per_opportunity=False)
         scores = _compute_fit_scores(db, opp, user)
         db.commit()
         scores = db.scalars(
@@ -343,11 +431,13 @@ def get_fit_scores(opp_id: str, user: User = Depends(get_current_user), db: Sess
 
 @router.post("/{opp_id}/fit-scores/compute", response_model=list[FitScoreOut])
 def compute_fit_scores(opp_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)) -> list[FitScoreOut]:
-    """Force a fresh ranking run."""
+    """Force a fresh ranking run. Throttled: once per opportunity every ten minutes, and a
+    few runs per organisation in that time. 429 with Retry-After otherwise."""
     opp = db.get(Opportunity, opp_id)
     if opp is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Opportunity not found")
     require_membership(db, user, opp.org_id, allowed_roles=MANAGE)
+    _throttle_fit_scores(opp, per_opportunity=True)
 
     _compute_fit_scores(db, opp, user)
     db.commit()
@@ -362,54 +452,69 @@ ngo_router = APIRouter(prefix="/ngo", tags=["ngo-opportunities"])
 
 @ngo_router.get("/opportunities", response_model=list[ShortlistedOpportunityOut])
 def list_shortlisted_opportunities(
+    org_id: str | None = Query(default=None, max_length=36, description="Only this NGO's shortlists"),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[ShortlistedOpportunityOut]:
-    """Opportunities this NGO has been selected for, and where each one stands.
+    """Opportunities the caller's NGOs have been selected for, and where each one stands.
 
     The published-opportunity feed answers "what exists"; this answers "who picked me",
     which is what an NGO acts on. Only current shortlist revisions count, so an NGO
     dropped in a later revision stops seeing the opportunity here.
+
+    Covers every NGO the caller belongs to (each row names its NGO in ngo_org_id), or
+    just `org_id`. Never one NGO picked by an unordered query: membership can be added
+    without consent, so such a pick could hide the caller's own NGO's shortlists.
     """
-    ngo_org = db.scalar(
-        select(Organization)
-        .join(Membership, Membership.org_id == Organization.id)
-        .where(Membership.user_id == user.id, Organization.org_type == OrgType.NGO)
-    )
-    if ngo_org is None:
+    if org_id is not None:
+        require_membership(db, user, org_id)
+        ngo_orgs = [o for o in [db.get(Organization, org_id)] if o is not None and o.org_type is OrgType.NGO]
+    else:
+        ngo_orgs = list(
+            db.scalars(
+                select(Organization)
+                .join(Membership, Membership.org_id == Organization.id)
+                .where(Membership.user_id == user.id, Organization.org_type == OrgType.NGO)
+                .order_by(Organization.name, Organization.id)
+            ).all()
+        )
+    if not ngo_orgs:
         return []
 
     shortlists = db.scalars(select(Shortlist).where(Shortlist.is_current == True)).all()
-    missing = missing_required_documents(db, ngo_org.id)
-    blockers = [f"Missing approved document: {d.value}" for d in sorted(missing, key=lambda x: x.value)]
 
     results: list[ShortlistedOpportunityOut] = []
-    for sl in shortlists:
-        if ngo_org.id not in (sl.ngo_ids or []):
-            continue
-        opp = db.get(Opportunity, sl.opportunity_id)
-        if opp is None:
-            continue
-        csr_org = db.get(Organization, opp.org_id)
-        proposal = db.scalar(
-            select(Proposal).where(
-                Proposal.opportunity_id == opp.id,
-                Proposal.ngo_id == ngo_org.id,
-                Proposal.is_current == True,
+    for ngo_org in ngo_orgs:
+        missing = missing_required_documents(db, ngo_org.id)
+        blockers = [f"Missing approved document: {d.value}" for d in sorted(missing, key=lambda x: x.value)]
+        for sl in shortlists:
+            if ngo_org.id not in (sl.ngo_ids or []):
+                continue
+            opp = db.get(Opportunity, sl.opportunity_id)
+            if opp is None:
+                continue
+            csr_org = db.get(Organization, opp.org_id)
+            proposal = db.scalar(
+                select(Proposal).where(
+                    Proposal.opportunity_id == opp.id,
+                    Proposal.ngo_id == ngo_org.id,
+                    Proposal.is_current == True,
+                )
             )
-        )
-        results.append(
-            ShortlistedOpportunityOut(
-                opportunity=_opportunity_out(opp),
-                csr_org_id=opp.org_id,
-                csr_org_name=csr_org.name if csr_org else "Unknown",
-                shortlisted_at=sl.selected_at,
-                proposal_id=proposal.id if proposal else None,
-                proposal_status=proposal.status if proposal else None,
-                can_submit_proposal=not blockers and proposal is None,
-                blockers=blockers,
+            results.append(
+                ShortlistedOpportunityOut(
+                    opportunity=_opportunity_out(opp),
+                    csr_org_id=opp.org_id,
+                    csr_org_name=csr_org.name if csr_org else "Unknown",
+                    shortlisted_at=sl.selected_at,
+                    proposal_id=proposal.id if proposal else None,
+                    proposal_status=proposal.status if proposal else None,
+                    can_submit_proposal=not blockers and proposal is None,
+                    blockers=blockers,
+                    ngo_org_id=ngo_org.id,
+                    ngo_org_name=ngo_org.name,
+                )
             )
-        )
 
     results.sort(key=lambda r: r.shortlisted_at, reverse=True)
     return results

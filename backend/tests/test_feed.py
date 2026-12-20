@@ -180,7 +180,7 @@ def test_geocode_endpoint_resolves_a_place(client, monkeypatch):
 
     monkeypatch.setattr("app.routers.feed.geocode", _geocode)
 
-    r = client.get("/geocode", params={"q": "Mumbai"})
+    r = client.get("/geocode", params={"q": "Mumbai"}, headers=auth(user_token(client, "donor@example.org")))
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["lat"] == 19.076 and body["lon"] == 72.8777 and body["display_name"] == "Mumbai, Maharashtra, India"
@@ -191,7 +191,7 @@ def test_geocode_endpoint_404s_for_unknown_place(client, monkeypatch):
         return None
 
     monkeypatch.setattr("app.routers.feed.geocode", _geocode)
-    r = client.get("/geocode", params={"q": "Nowhereville"})
+    r = client.get("/geocode", params={"q": "Nowhereville"}, headers=auth(user_token(client, "donor@example.org")))
     assert r.status_code == 404
 
 

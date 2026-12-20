@@ -61,7 +61,8 @@ def test_organisation_can_open_a_thread_with_platform_staff(client):
 
     r = client.post(
         "/conversations",
-        json={"subject": "Verification seems stuck", "message": "We uploaded everything two weeks ago."},
+        json={"subject": "Verification seems stuck", "message": "We uploaded everything two weeks ago.",
+              "as_org_id": org},
         headers=auth(ngo_token),
     )
     assert r.status_code == 201, r.text
@@ -295,7 +296,7 @@ def test_sql_filter_and_per_row_rule_agree(client):
                 headers=auth(admin))
     client.post("/conversations", json={"subject": "To Trust B", "message": "Hi.", "org_id": org_b},
                 headers=auth(admin))
-    client.post("/conversations", json={"subject": "From Trust A", "message": "Hi."},
+    client.post("/conversations", json={"subject": "From Trust A", "message": "Hi.", "as_org_id": org_a},
                 headers=auth(ngo_a))
     client.post("/conversations", json={"subject": "Asha asks", "message": "Hi."},
                 headers=auth(donor_a))
@@ -346,7 +347,7 @@ def test_staff_membership_narrows_rather_than_widens_access(client):
     other_token, other_org = _ngo(client, "other@ngo.org", "Other Trust")
 
     # The staff member's own organisation opens a thread; staff also writes to another org.
-    client.post("/conversations", json={"subject": "From my own org", "message": "Hi."},
+    client.post("/conversations", json={"subject": "From my own org", "message": "Hi.", "as_org_id": own},
                 headers=auth(admin))
     client.post("/conversations", json={"subject": "To another org", "message": "Hi.", "org_id": other_org},
                 headers=auth(admin))
@@ -378,7 +379,7 @@ def test_csr_can_open_a_thread_directly_with_an_ngo_without_a_proposal(client):
     r = client.post(
         "/conversations",
         json={"subject": "Interested in your work", "message": "Could we fund a borewell project?",
-              "target_org_id": ngo_org},
+              "target_org_id": ngo_org, "as_org_id": csr_org},
         headers=auth(csr_token),
     )
     assert r.status_code == 201, r.text
@@ -403,7 +404,7 @@ def test_ngo_can_open_a_thread_directly_with_a_csr(client):
     r = client.post(
         "/conversations",
         json={"subject": "About your opportunity", "message": "We would like to discuss eligibility.",
-              "target_org_id": csr_org},
+              "target_org_id": csr_org, "as_org_id": ngo_org},
         headers=auth(ngo_token),
     )
     assert r.status_code == 201, r.text
@@ -419,7 +420,7 @@ def test_org_org_conversation_cannot_be_opened_between_two_ngos(client):
 
     r = client.post(
         "/conversations",
-        json={"subject": "Hi", "message": "Hello", "target_org_id": ngo_a},
+        json={"subject": "Hi", "message": "Hello", "target_org_id": ngo_a, "as_org_id": ngo_b},
         headers=auth(token_b),
     )
     assert r.status_code == 422
@@ -429,7 +430,7 @@ def test_org_org_conversation_cannot_be_opened_with_your_own_organisation(client
     token, org = _ngo(client)
     r = client.post(
         "/conversations",
-        json={"subject": "Hi", "message": "Hello", "target_org_id": org},
+        json={"subject": "Hi", "message": "Hello", "target_org_id": org, "as_org_id": org},
         headers=auth(token),
     )
     assert r.status_code == 422
@@ -437,16 +438,16 @@ def test_org_org_conversation_cannot_be_opened_with_your_own_organisation(client
 
 def test_reopening_the_same_org_org_conversation_posts_into_it_instead_of_duplicating(client):
     _, ngo_org = _ngo(client)
-    csr_token, _csr_org = _csr(client)
+    csr_token, csr_org = _csr(client)
 
     first = client.post(
         "/conversations",
-        json={"subject": "Hello", "message": "First message", "target_org_id": ngo_org},
+        json={"subject": "Hello", "message": "First message", "target_org_id": ngo_org, "as_org_id": csr_org},
         headers=auth(csr_token),
     ).json()
     second = client.post(
         "/conversations",
-        json={"subject": "Hello again", "message": "Second message", "target_org_id": ngo_org},
+        json={"subject": "Hello again", "message": "Second message", "target_org_id": ngo_org, "as_org_id": csr_org},
         headers=auth(csr_token),
     ).json()
 
@@ -457,12 +458,12 @@ def test_reopening_the_same_org_org_conversation_posts_into_it_instead_of_duplic
 
 def test_staff_are_not_a_party_to_an_org_org_conversation(client):
     _, ngo_org = _ngo(client)
-    csr_token, _csr_org = _csr(client)
+    csr_token, csr_org = _csr(client)
     admin = _staff(client)
 
     convo = client.post(
         "/conversations",
-        json={"subject": "Hello", "message": "Hi there", "target_org_id": ngo_org},
+        json={"subject": "Hello", "message": "Hi there", "target_org_id": ngo_org, "as_org_id": csr_org},
         headers=auth(csr_token),
     ).json()["id"]
 
@@ -473,12 +474,12 @@ def test_staff_are_not_a_party_to_an_org_org_conversation(client):
 
 def test_an_unrelated_organisation_cannot_read_an_org_org_conversation(client):
     ngo_token, ngo_org = _ngo(client)
-    csr_token, _csr_org = _csr(client)
+    csr_token, csr_org = _csr(client)
     outsider_token, _outsider_org = _csr(client, "other@funder.org", "Other Fund")
 
     convo = client.post(
         "/conversations",
-        json={"subject": "Hello", "message": "Hi there", "target_org_id": ngo_org},
+        json={"subject": "Hello", "message": "Hi there", "target_org_id": ngo_org, "as_org_id": csr_org},
         headers=auth(csr_token),
     ).json()["id"]
 
@@ -520,11 +521,11 @@ def test_donor_cannot_open_a_direct_thread_with_a_csr(client):
 
 def test_either_side_can_close_an_org_org_conversation(client):
     ngo_token, ngo_org = _ngo(client)
-    csr_token, _csr_org = _csr(client)
+    csr_token, csr_org = _csr(client)
 
     convo = client.post(
         "/conversations",
-        json={"subject": "Hello", "message": "Hi there", "target_org_id": ngo_org},
+        json={"subject": "Hello", "message": "Hi there", "target_org_id": ngo_org, "as_org_id": csr_org},
         headers=auth(csr_token),
     ).json()["id"]
 
@@ -557,7 +558,8 @@ def test_filter_and_side_of_agree_across_org_org_and_donor_ngo_threads(client):
     admin = _staff(client)
     outsider_token = user_token(client, "nobody@elsewhere.org")
 
-    client.post("/conversations", json={"subject": "Org to org", "message": "Hi", "target_org_id": ngo_org},
+    client.post("/conversations", json={"subject": "Org to org", "message": "Hi", "target_org_id": ngo_org,
+                                        "as_org_id": csr_org},
                 headers=auth(csr_token))
     client.post("/conversations", json={"subject": "Donor to NGO", "message": "Hi", "target_org_id": ngo_org},
                 headers=auth(donor_token))

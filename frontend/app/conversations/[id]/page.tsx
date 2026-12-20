@@ -9,6 +9,9 @@ import { Textarea } from '@/components/ui/textarea';
 import { Button } from '@/components/ui/button';
 import type { Conversation, ConversationMessage, Me } from '@/lib/types';
 
+// The API returns the latest messages first page; older ones are fetched on request.
+const PAGE_SIZE = 100;
+
 const SIDE_LABEL: Record<string, string> = {
   ADMIN: 'Platform staff',
   ORG: 'Your organisation',
@@ -24,23 +27,25 @@ export default function ConversationPage() {
   const [draft, setDraft] = useState('');
   const [sending, setSending] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState('');
   const endRef = useRef<HTMLDivElement>(null);
 
   const load = useCallback(async () => {
     try {
-      const [me, all, msgs] = await Promise.all([
+      const [me, found, msgs] = await Promise.all([
         api<Me>('/auth/me'),
-        api<Conversation[]>('/conversations'),
-        api<ConversationMessage[]>(`/conversations/${id}/messages`),
+        api<Conversation>(`/conversations/${id}`),
+        api<ConversationMessage[]>(`/conversations/${id}/messages?limit=${PAGE_SIZE}`),
       ]);
-      const found = all.find((c) => c.id === id) ?? null;
       setMyUserId(me.id);
       setConversation(found);
       setMessages(msgs || []);
-      setError(found ? '' : 'This conversation was not found, or you are not part of it.');
+      setHasOlder((msgs || []).length === PAGE_SIZE);
+      setError('');
       // Opening a thread is reading it.
-      if (found) await api(`/conversations/${id}/read`, { method: 'POST' });
+      await api(`/conversations/${id}/read`, { method: 'POST' });
     } catch {
       setError('This conversation was not found, or you are not part of it.');
     } finally {
@@ -56,9 +61,27 @@ export default function ConversationPage() {
     load();
   }, [load, router]);
 
+  // Follow new messages at the bottom, but stay put when earlier ones are prepended.
+  const lastMessageId = messages.length > 0 ? messages[messages.length - 1].id : null;
   useEffect(() => {
     endRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
+  }, [lastMessageId]);
+
+  async function loadOlder() {
+    if (messages.length === 0) return;
+    setLoadingOlder(true);
+    try {
+      const older = await api<ConversationMessage[]>(
+        `/conversations/${id}/messages?limit=${PAGE_SIZE}&before=${encodeURIComponent(messages[0].id)}`,
+      );
+      setMessages((m) => [...(older || []), ...m]);
+      setHasOlder((older || []).length === PAGE_SIZE);
+    } catch {
+      setError('Earlier messages could not be loaded.');
+    } finally {
+      setLoadingOlder(false);
+    }
+  }
 
   async function send(e: FormEvent) {
     e.preventDefault();
@@ -113,6 +136,14 @@ export default function ConversationPage() {
         <p role="alert" className="rounded-sm border border-status-rejected/40 bg-status-rejected/10 p-3 text-status-rejected">
           {error}
         </p>
+      )}
+
+      {hasOlder && (
+        <div className="text-center">
+          <Button type="button" variant="secondary" size="md" onClick={loadOlder} disabled={loadingOlder}>
+            {loadingOlder ? 'Loading…' : 'Load earlier messages'}
+          </Button>
+        </div>
       )}
 
       <ul className="space-y-3">

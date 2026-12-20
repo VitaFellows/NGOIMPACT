@@ -31,27 +31,43 @@ REQUIRED_DOCS = [
 ]
 
 
-def _conversation(client):
-    """An NGO and a CSR with one proposal between them. Returns the ids and tokens."""
+def _conversation(client, prescreen: str | None = "PENDING_CSR"):
+    """An NGO and a verified CSR with one proposal between them. Returns the ids and tokens.
+
+    The platform pre-screen clears the proposal (PENDING_CSR) unless `prescreen` says
+    otherwise: None leaves it SUBMITTED, "ADMIN_REJECTED" rejects it. A funder sees a
+    proposal thread only once the pre-screen has cleared it.
+    """
     ngo_token = user_token(client, "owner@ngo.org")
     ngo = client.post("/orgs", json={"name": "Shanti Trust", "org_type": "NGO"},
                       headers=auth(ngo_token)).json()["id"]
     _approve(client, ngo)
     _approve_docs(client, ngo, "owner@ngo.org", REQUIRED_DOCS)
+    admin = login(client, "ops@platform.org")  # registered and promoted by _approve
 
     csr_token = user_token(client, "lead@foundation.org")
     csr = client.post("/orgs", json={"name": "Acme Foundation", "org_type": "CSR"},
                       headers=auth(csr_token)).json()["id"]
+    r = client.post(f"/admin/organizations/{csr}/verification", json={"decision": "APPROVED"}, headers=auth(admin))
+    assert r.status_code == 200, r.text
 
     opp = client.post("/csr/opportunities", json=OPPORTUNITY, headers=auth(csr_token)).json()["id"]
-    client.post(f"/csr/opportunities/{opp}/publish", headers=auth(csr_token))
-    client.post("/csr/opportunities/shortlist",
-                json={"opportunity_id": opp, "ngo_ids": [ngo]}, headers=auth(csr_token))
+    r = client.post(f"/csr/opportunities/{opp}/publish", headers=auth(csr_token))
+    assert r.status_code == 200, r.text
+    r = client.post("/csr/opportunities/shortlist",
+                    json={"opportunity_id": opp, "ngo_ids": [ngo]}, headers=auth(csr_token))
+    assert r.status_code == 201, r.text
 
     r = client.post("/ngo/proposals", json={**PROPOSAL, "opportunity_id": opp}, headers=auth(ngo_token))
     assert r.status_code == 201, r.text
-    return {"ngo_token": ngo_token, "csr_token": csr_token,
-            "proposal": r.json()["id"], "opportunity": opp}
+    proposal = r.json()["id"]
+    if prescreen is not None:
+        r = client.post(f"/admin/proposals/{proposal}/decisions",
+                        json={"decision": prescreen, "reason": "Pre-screen decision for the test."},
+                        headers=auth(admin))
+        assert r.status_code == 200, r.text
+    return {"ngo_token": ngo_token, "csr_token": csr_token, "admin_token": admin,
+            "proposal": proposal, "opportunity": opp, "ngo": ngo, "csr": csr}
 
 
 def test_inbox_shows_the_thread_to_both_sides_with_the_right_counterparty(client):
@@ -233,11 +249,11 @@ def test_inbox_shows_the_right_counterparty_name_for_org_to_org_threads(client):
     ngo_token = user_token(client, "owner@ngo.org")
     ngo = client.post("/orgs", json={"name": "Shanti Trust", "org_type": "NGO"}, headers=auth(ngo_token)).json()["id"]
     csr_token = user_token(client, "lead@foundation.org")
-    client.post("/orgs", json={"name": "Acme Foundation", "org_type": "CSR"}, headers=auth(csr_token))
+    csr = client.post("/orgs", json={"name": "Acme Foundation", "org_type": "CSR"}, headers=auth(csr_token)).json()["id"]
 
     client.post(
         "/conversations",
-        json={"subject": "Interested in your work", "message": "Hello!", "target_org_id": ngo},
+        json={"subject": "Interested in your work", "message": "Hello!", "target_org_id": ngo, "as_org_id": csr},
         headers=auth(csr_token),
     )
 
