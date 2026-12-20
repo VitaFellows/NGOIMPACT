@@ -499,6 +499,18 @@ def pause_recurring_donation(
 
     recurring.status = "PAUSED"
     recurring.paused_at = datetime.now(UTC)
+    campaign = db.get(Campaign, recurring.campaign_id)
+
+    # Audit is staged in the same transaction as the pause, then committed together.
+    record_audit(
+        db,
+        action="recurring_donation.paused",
+        resource_type="recurring_donation",
+        resource_id=recurring.id,
+        actor_user_id=actor.id,
+        org_id=campaign.ngo_id if campaign else None,
+        details={"subscription_id": recurring.gateway_subscription_id},
+    )
     db.commit()
 
     return RecurringDonationOut(
@@ -531,6 +543,18 @@ def resume_recurring_donation(
 
     recurring.status = "ACTIVE"
     recurring.paused_at = None
+    campaign = db.get(Campaign, recurring.campaign_id)
+
+    # Audit is staged in the same transaction as the resume, then committed together.
+    record_audit(
+        db,
+        action="recurring_donation.resumed",
+        resource_type="recurring_donation",
+        resource_id=recurring.id,
+        actor_user_id=actor.id,
+        org_id=campaign.ngo_id if campaign else None,
+        details={"subscription_id": recurring.gateway_subscription_id},
+    )
     db.commit()
 
     return RecurringDonationOut(

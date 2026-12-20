@@ -5,6 +5,7 @@ from sqlalchemy import select
 
 from app.db import SessionLocal
 from app.models import AuditEvent, RecurringDonation
+from app.routers import payments
 from tests.helpers import auth, user_token
 from tests.test_payments_receipts import _admin, _ngo_with_campaign
 
@@ -140,3 +141,80 @@ def test_a_platform_admin_can_manage_a_subscription_made_without_an_account(clie
         audit = db.scalar(select(AuditEvent).where(
             AuditEvent.action == "recurring_donation.cancelled", AuditEvent.resource_id == recurring_id))
         assert audit is not None and audit.actor_user_id == admin_id
+
+
+# --- Audit: pause and resume are audited in the same transaction, like cancel (CLAUDE.md). ---
+
+MANUAL_ACTIONS = ("recurring_donation.paused", "recurring_donation.resumed", "recurring_donation.cancelled")
+
+
+def _audit_rows(recurring_id: str) -> list[AuditEvent]:
+    with SessionLocal() as db:
+        return list(db.scalars(
+            select(AuditEvent)
+            .where(AuditEvent.resource_id == recurring_id, AuditEvent.action.in_(MANUAL_ACTIONS))
+            .order_by(AuditEvent.seq)
+        ))
+
+
+def test_pause_and_resume_are_audited_with_the_donor_as_actor(client):
+    donor = user_token(client, "donor@example.com")
+    ngo_org, campaign_id = _ngo_with_campaign(client)
+    recurring_id = _create(client, campaign_id, donor)
+    donor_id = client.get("/auth/me", headers=auth(donor)).json()["id"]
+
+    assert client.post(f"/payments/recurring/{recurring_id}/pause", headers=auth(donor)).status_code == 200
+    assert client.post(f"/payments/recurring/{recurring_id}/resume", headers=auth(donor)).status_code == 200
+
+    rows = _audit_rows(recurring_id)
+    assert [r.action for r in rows] == ["recurring_donation.paused", "recurring_donation.resumed"]
+    for row in rows:
+        assert row.resource_type == "recurring_donation"
+        assert row.actor_user_id == donor_id
+        assert row.org_id == ngo_org
+        assert row.details == {"subscription_id": f"sub_{recurring_id}"}
+        assert row.row_hash is not None
+
+
+def test_an_admin_pause_and_resume_are_audited_with_the_admin_as_actor(client):
+    _, campaign_id = _ngo_with_campaign(client)
+    recurring_id = _create(client, campaign_id, token=None)
+    admin = _admin(client)
+    admin_id = client.get("/auth/me", headers=auth(admin)).json()["id"]
+
+    assert client.post(f"/payments/recurring/{recurring_id}/pause", headers=auth(admin)).status_code == 200
+    assert client.post(f"/payments/recurring/{recurring_id}/resume", headers=auth(admin)).status_code == 200
+
+    rows = _audit_rows(recurring_id)
+    assert [r.action for r in rows] == ["recurring_donation.paused", "recurring_donation.resumed"]
+    assert all(r.actor_user_id == admin_id for r in rows)
+
+
+def test_refused_pause_and_resume_write_no_audit_rows(client):
+    donor = user_token(client, "donor@example.com")
+    stranger = user_token(client, "stranger@example.com")
+    _, campaign_id = _ngo_with_campaign(client)
+    recurring_id = _create(client, campaign_id, donor)
+
+    assert client.post(f"/payments/recurring/{recurring_id}/pause").status_code == 401
+    assert client.post(f"/payments/recurring/{recurring_id}/pause", headers=auth(stranger)).status_code == 404
+    # Not paused, so resume is refused by the state rules.
+    assert client.post(f"/payments/recurring/{recurring_id}/resume", headers=auth(donor)).status_code == 409
+
+    assert _audit_rows(recurring_id) == []
+
+
+@pytest.mark.parametrize(("action", "ready"), [("pause", "ACTIVE"), ("resume", "PAUSED")])
+def test_if_the_audit_row_cannot_be_written_the_change_is_not_saved(client, monkeypatch, action, ready):
+    donor = user_token(client, "donor@example.com")
+    _, campaign_id = _ngo_with_campaign(client)
+    recurring_id = _create(client, campaign_id, donor)
+    _set_status(recurring_id, ready)
+
+    def audit_store_down(*args, **kwargs):
+        raise RuntimeError("audit store unavailable")
+
+    monkeypatch.setattr(payments, "record_audit", audit_store_down)
+
+    assert client.post(f"/payments/recurring/{recurring_id}/{action}", headers=auth(donor)).status_code == 500
+    assert _status(recurring_id) == ready
