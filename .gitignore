@@ -11,3 +11,4 @@ out/
 *.log
 .claude/worktrees/
 *.egg-info/
+*.tsbuildinfo
