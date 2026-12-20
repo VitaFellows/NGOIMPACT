@@ -3,7 +3,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '@/lib/api';
 import Link from 'next/link';
-import { MessageSquare, CheckCircle2, PencilLine, Megaphone } from 'lucide-react';
+import { MessageSquare, CheckCircle2, PencilLine, Megaphone, Star, Flag } from 'lucide-react';
 
 interface Notification {
   id: string;
