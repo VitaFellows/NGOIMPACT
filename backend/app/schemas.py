@@ -838,6 +838,39 @@ class CampaignOut(BaseModel):
     published_at: datetime | None = None
 
 
+class PublicCampaignOut(BaseModel):
+    """A campaign as the public sees it: CampaignOut without the reviewer's notes.
+
+    rejection_reason and admin_notes are written by platform reviewers for the NGO and are
+    never part of a public projection, even after the campaign goes LIVE.
+    """
+    id: str
+    ngo_id: str
+    ngo_name: str
+    ngo_sectors: list[str]
+    ngo_geographies: list[str]
+    title: str
+    description: str
+    mission: str
+    beneficiary_count: int | None = None
+    beneficiary_description: str
+    impact_statement: str
+    budget_total: int
+    currency: str
+    budget_breakdown: dict | None = None
+    duration_months: int
+    status: str
+    hero_image_url: str | None = None
+    images: list[str]
+    view_count: int
+    donation_count: int
+    amount_raised: int
+    verification_status: str
+    verified_at: datetime | None = None
+    created_at: datetime
+    published_at: datetime | None = None
+
+
 class CampaignReviewOut(BaseModel):
     id: str
     campaign_id: str

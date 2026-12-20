@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from app.audit import record_audit
 from app.db import get_db
 from app.deps import get_current_user, get_current_user_optional
-from app.domain.visibility import PUBLIC_NGO_FILTER
+from app.domain.visibility import PUBLIC_CAMPAIGN_STATUSES, PUBLIC_NGO_FILTER
 from app.models import (
     Campaign,
     CampaignMilestone,
@@ -21,7 +21,7 @@ from app.models import (
     User,
 )
 from app.schemas import (
-    CampaignOut,
+    PublicCampaignOut,
     CampaignMilestoneOut,
     DonationTypeOut,
     CampaignDonationIn,
@@ -30,26 +30,47 @@ from app.schemas import (
 
 router = APIRouter(tags=["campaigns-public"])
 
+def _public_campaign_select():
+    """Campaigns the public may see: a public status, from an NGO that is itself public."""
+    return (
+        select(Campaign, Organization.name, NgoProfile.sectors, NgoProfile.geographies)
+        .join(Organization, Organization.id == Campaign.ngo_id)
+        .join(NgoProfile, NgoProfile.org_id == Organization.id)
+        .where(Campaign.status.in_(PUBLIC_CAMPAIGN_STATUSES), *PUBLIC_NGO_FILTER)
+    )
+
+
+def _public_campaign_or_404(db: Session, campaign_id: str) -> Campaign:
+    """The campaign, if the public may see it. Otherwise the same 404 as an unknown id."""
+    campaign = db.scalar(_public_campaign_select().with_only_columns(Campaign).where(Campaign.id == campaign_id))
+    if campaign is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
+    return campaign
+
 
 # Public Campaign Browsing
-@router.get("/campaigns", response_model=list[CampaignOut])
+@router.get("/campaigns", response_model=list[PublicCampaignOut])
 def list_campaigns(
     db: Session = Depends(get_db),
-    status_filter: str = Query(default="LIVE", description="LIVE, COMPLETED, PAUSED"),
+    status_filter: str = Query(default="LIVE", description="Public statuses only: LIVE"),
     search: Optional[str] = Query(default=None, description="Search in title/mission"),
     sort_by: str = Query(default="recent", description="recent, trending, ending_soon"),
     sectors: list[str] | None = Query(default=None, description="Only campaigns from NGOs working in one of these sectors"),
     geographies: list[str] | None = Query(default=None, description="Only campaigns from NGOs working in one of these geographies"),
     limit: int = Query(default=20, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
-) -> list[CampaignOut]:
-    """Browse LIVE campaigns, for NGOs that are verified and have a published profile."""
-    query = (
-        select(Campaign, Organization.name, NgoProfile.sectors, NgoProfile.geographies)
-        .join(Organization, Organization.id == Campaign.ngo_id)
-        .join(NgoProfile, NgoProfile.org_id == Organization.id)
-        .where(Campaign.status == status_filter, *PUBLIC_NGO_FILTER)
-    )
+) -> list[PublicCampaignOut]:
+    """Browse LIVE campaigns, for NGOs that are verified and have a published profile.
+
+    status_filter accepts only public statuses: drafts, campaigns in review and rejected
+    campaigns are never listed here (the NGO and admins see them on their own routes).
+    """
+    if status_filter not in PUBLIC_CAMPAIGN_STATUSES:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"status_filter must be one of: {', '.join(PUBLIC_CAMPAIGN_STATUSES)}",
+        )
+    query = _public_campaign_select().where(Campaign.status == status_filter)
 
     if search:
         search_term = f"%{search.lower()}%"
@@ -77,18 +98,13 @@ def list_campaigns(
     return [_campaign_out(c, ngo_name, list(ngo_sectors), list(ngo_geographies)) for c, ngo_name, ngo_sectors, ngo_geographies in page]
 
 
-@router.get("/campaigns/{campaign_id}", response_model=CampaignOut)
+@router.get("/campaigns/{campaign_id}", response_model=PublicCampaignOut)
 def get_campaign_for_donor(
     campaign_id: str,
     db: Session = Depends(get_db),
-) -> CampaignOut:
+) -> PublicCampaignOut:
     """Get campaign details for donor view (public campaigns only)."""
-    row = db.execute(
-        select(Campaign, Organization.name, NgoProfile.sectors, NgoProfile.geographies)
-        .join(Organization, Organization.id == Campaign.ngo_id)
-        .join(NgoProfile, NgoProfile.org_id == Organization.id)
-        .where(Campaign.id == campaign_id, Campaign.status == "LIVE", *PUBLIC_NGO_FILTER)
-    ).first()
+    row = db.execute(_public_campaign_select().where(Campaign.id == campaign_id)).first()
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
     campaign, ngo_name, ngo_sectors, ngo_geographies = row
@@ -106,9 +122,7 @@ def get_campaign_milestones_for_donor(
     db: Session = Depends(get_db),
 ) -> list[CampaignMilestoneOut]:
     """Get milestones for a campaign (donor view)."""
-    campaign = db.get(Campaign, campaign_id)
-    if campaign is None or campaign.status != "LIVE":
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
+    _public_campaign_or_404(db, campaign_id)
 
     milestones = db.scalars(
         select(CampaignMilestone)
@@ -124,9 +138,7 @@ def get_donation_types_for_donor(
     db: Session = Depends(get_db),
 ) -> list[DonationTypeOut]:
     """Get donation type options for a campaign."""
-    campaign = db.get(Campaign, campaign_id)
-    if campaign is None or campaign.status != "LIVE":
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
+    _public_campaign_or_404(db, campaign_id)
 
     types = db.scalars(
         select(DonationType)
@@ -142,9 +154,7 @@ def get_campaign_impact(
     db: Session = Depends(get_db),
 ) -> dict:
     """Get impact metrics for a campaign."""
-    campaign = db.get(Campaign, campaign_id)
-    if campaign is None or campaign.status != "LIVE":
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
+    campaign = _public_campaign_or_404(db, campaign_id)
 
     # Get stats
     total_donors = db.scalar(
@@ -336,8 +346,9 @@ def get_my_donation_stats(
 
 
 # Helpers
-def _campaign_out(c: Campaign, ngo_name: str, ngo_sectors: list[str], ngo_geographies: list[str]) -> CampaignOut:
-    return CampaignOut(
+def _campaign_out(c: Campaign, ngo_name: str, ngo_sectors: list[str], ngo_geographies: list[str]) -> PublicCampaignOut:
+    # Deliberately no rejection_reason or admin_notes: reviewer notes are never public.
+    return PublicCampaignOut(
         id=c.id,
         ngo_id=c.ngo_id,
         ngo_name=ngo_name,
@@ -361,8 +372,6 @@ def _campaign_out(c: Campaign, ngo_name: str, ngo_sectors: list[str], ngo_geogra
         amount_raised=c.amount_raised,
         verification_status=c.verification_status,
         verified_at=c.verified_at,
-        rejection_reason=c.rejection_reason,
-        admin_notes=c.admin_notes,
         created_at=c.created_at,
         published_at=c.published_at,
     )
