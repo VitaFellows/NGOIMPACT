@@ -517,7 +517,7 @@ def test_extract_website_needs_owner_or_admin(client, stub_fetch):
     org = _ngo(client, owner)
     member = user_token(client, "member@ngo.org")
     added = client.post(f"/orgs/{org}/members", json={"email": "member@ngo.org", "role": "MEMBER"}, headers=auth(owner))
-    assert added.status_code == 201, added.text
+    assert added.status_code == 202, added.text
     r = client.post(
         f"/orgs/{org}/profile/extract-website", json={"website_url": "https://ngo.example"}, headers=auth(member)
     )
