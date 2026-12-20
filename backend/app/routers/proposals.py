@@ -396,14 +396,22 @@ def request_changes(
 
 # Profile generation endpoints
 @router.post("/ngo/generate-about")
-def generate_about(
+async def generate_about(
     payload: dict,
     user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ) -> dict:
-    """Generate about section based on mission, sectors, and optionally website content."""
+    """Generate about section based on mission, sectors, and optionally website content.
+
+    The website is read through the shared safe fetcher (https only, public addresses only,
+    bounded size and time); an http:// or unreachable site is skipped like any failed fetch.
+    Async so the fetch does not hold a worker thread; the blocking LLM call runs in one.
+    """
+    from fastapi.concurrency import run_in_threadpool
+
     from app.config import settings
+    from app.services.website_extractor import limit_website_fetches, read_website_for_about
     import httpx
-    from bs4 import BeautifulSoup
 
     mission = payload.get("mission", "")
     sectors = payload.get("sectors", [])
@@ -412,26 +420,20 @@ def generate_about(
     if not mission or not sectors:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Mission and sectors are required")
 
+    # Nothing below reads the database: return its connection to the pool before network I/O.
+    user_id = user.id
+    await run_in_threadpool(db.close)
+
     # Try to fetch website content if URL provided
     website_content = ""
     if website_url:
+        limit_website_fetches(user_id)
         try:
             # Add https:// if not present
             if not website_url.startswith(("http://", "https://")):
                 website_url = f"https://{website_url}"
 
-            response = httpx.get(website_url, timeout=5, follow_redirects=True)
-            if response.status_code == 200:
-                soup = BeautifulSoup(response.content, "html.parser")
-
-                # Extract meta description
-                meta_desc = soup.find("meta", attrs={"name": "description"})
-                if meta_desc:
-                    website_content += "Meta description: " + meta_desc.get("content", "") + "\n"
-
-                # Extract all text, limit to first 2000 chars
-                text = soup.get_text(separator=" ", strip=True)
-                website_content += text[:2000]
+            website_content = await read_website_for_about(website_url)
         except Exception:
             # Silently fail website fetch
             website_content = ""
@@ -465,7 +467,8 @@ Generate 2-3 sentences describing the organization's work, approach, and impact.
 Return ONLY the text, no JSON."""
 
         # Use OpenRouter API
-        response = httpx.post(
+        response = await run_in_threadpool(
+            httpx.post,
             "https://openrouter.ai/api/v1/chat/completions",
             headers={
                 "Authorization": f"Bearer {settings.llm_api_key}",

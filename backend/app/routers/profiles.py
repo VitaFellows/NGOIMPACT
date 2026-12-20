@@ -175,8 +175,30 @@ def unpublish_profile(org_id: str, user: User = Depends(get_current_user), db: S
 
 
 @router.post("/extract-website", response_model=WebsiteExtractOut)
-async def extract_website(payload: WebsiteExtractIn) -> WebsiteExtractOut:
-    """Extract structured data from a website URL."""
+async def extract_website(
+    org_id: str,
+    payload: WebsiteExtractIn,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> WebsiteExtractOut:
+    """Extract structured data from a website URL, for an OWNER or ADMIN of this org.
+
+    The fetch is limited per user and goes through the shared safe fetcher (https only, public
+    addresses only, bounded size and time).
+    """
+    from fastapi.concurrency import run_in_threadpool
+
+    from app.services.website_extractor import limit_website_fetches
+
+    def authorize() -> str:
+        require_membership(db, user, org_id, allowed_roles=MANAGE)
+        user_id = user.id
+        # Nothing below reads the database: return its connection before the network fetch.
+        db.close()
+        return user_id
+
+    user_id = await run_in_threadpool(authorize)
+    limit_website_fetches(user_id)
     data = await fetch_website(payload.website_url)
     if data is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Could not fetch or parse the website")
