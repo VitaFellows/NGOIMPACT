@@ -432,6 +432,9 @@ class OpportunityIn(BaseModel):
     deadline: date
     requirements_text: str = Field(min_length=10)
     fcra_required: bool = False
+    # The CSR organisation the opportunity belongs to. Required only when the caller
+    # manages more than one; never inferred from an unordered membership lookup.
+    org_id: str | None = Field(default=None, max_length=36)
 
 
 class OpportunityOut(BaseModel):
@@ -477,6 +480,9 @@ class ShortlistedOpportunityOut(BaseModel):
     proposal_status: str | None = None
     can_submit_proposal: bool
     blockers: list[str] = Field(default_factory=list)
+    # Which of the caller's NGOs was shortlisted (a user may belong to more than one).
+    ngo_org_id: str | None = None
+    ngo_org_name: str | None = None
 
 
 class ShortlistOut(BaseModel):

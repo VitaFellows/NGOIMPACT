@@ -47,6 +47,7 @@ def _approved_proposal(client):
     csr_token = user_token(client, "lead@foundation.org")
     csr = client.post("/orgs", json={"name": "Acme Foundation", "org_type": "CSR"},
                       headers=auth(csr_token)).json()["id"]
+    _verify_csr(client, csr)
 
     opp = client.post("/csr/opportunities", json=OPPORTUNITY, headers=auth(csr_token)).json()["id"]
     client.post(f"/csr/opportunities/{opp}/publish", headers=auth(csr_token))
@@ -65,6 +66,13 @@ def _approved_proposal(client):
 
     return {"ngo_token": ngo_token, "csr_token": csr_token, "proposal": proposal, "opportunity": opp,
             "committed_amount_minor": PROPOSAL["budget_requested"]}
+
+
+def _verify_csr(client, csr_org: str) -> None:
+    """Only a platform-verified CSR may publish, shortlist and approve."""
+    r = client.post(f"/admin/organizations/{csr_org}/verification", json={"decision": "APPROVED"},
+                    headers=auth(_admin(client)))
+    assert r.status_code == 200, r.text
 
 
 def _admin(client) -> str:
@@ -147,7 +155,8 @@ def test_schedule_without_an_approved_commitment_is_409(client):
     _approve(client, ngo)
     _approve_docs(client, ngo, "owner@ngo.org", REQUIRED_DOCS)
     csr_token = user_token(client, "lead@foundation.org")
-    client.post("/orgs", json={"name": "Acme Foundation", "org_type": "CSR"}, headers=auth(csr_token))
+    csr = client.post("/orgs", json={"name": "Acme Foundation", "org_type": "CSR"}, headers=auth(csr_token)).json()["id"]
+    _verify_csr(client, csr)
     opp = client.post("/csr/opportunities", json=OPPORTUNITY, headers=auth(csr_token)).json()["id"]
     client.post(f"/csr/opportunities/{opp}/publish", headers=auth(csr_token))
     client.post("/csr/opportunities/shortlist", json={"opportunity_id": opp, "ngo_ids": [ngo]}, headers=auth(csr_token))

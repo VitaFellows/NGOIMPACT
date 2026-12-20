@@ -2,7 +2,7 @@
 
 import { useRouter, useParams } from 'next/navigation';
 import { useState, useEffect, useCallback } from 'react';
-import { api } from '@/lib/api';
+import { api, ApiError } from '@/lib/api';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -81,7 +81,11 @@ export default function ShortlistPage() {
       });
       router.push(`/csr/opportunities/${params.id}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to create shortlist');
+      setError(
+        err instanceof ApiError && err.blockers.length > 0
+          ? `${err.message}: ${err.blockers.join('; ')}`
+          : err instanceof Error ? err.message : 'Failed to create shortlist',
+      );
     } finally {
       setLoading(false);
     }

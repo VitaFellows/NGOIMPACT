@@ -71,12 +71,21 @@ def _eligible_ngo(client, email: str, name: str) -> tuple[str, str]:
     return token, org
 
 
+def _verified_csr(client, email: str, name: str) -> tuple[str, str]:
+    """A CSR organisation the platform has verified: only those may publish and shortlist."""
+    csr_token = user_token(client, email)
+    csr_org = client.post("/orgs", json={"name": name, "org_type": "CSR"}, headers=auth(csr_token)).json()["id"]
+    r = client.post(f"/admin/organizations/{csr_org}/verification", json={"decision": "APPROVED"},
+                    headers=auth(_admin(client)))
+    assert r.status_code == 200, r.text
+    return csr_token, csr_org
+
+
 def _published_opportunity(client) -> tuple[str, str]:
-    csr_token = user_token(client, "lead@foundation.org")
-    csr_org = client.post("/orgs", json={"name": "Acme Foundation", "org_type": "CSR"},
-                          headers=auth(csr_token)).json()["id"]
+    csr_token, _csr_org = _verified_csr(client, "lead@foundation.org", "Acme Foundation")
     opp = client.post("/csr/opportunities", json=OPPORTUNITY, headers=auth(csr_token)).json()["id"]
-    client.post(f"/csr/opportunities/{opp}/publish", headers=auth(csr_token))
+    r = client.post(f"/csr/opportunities/{opp}/publish", headers=auth(csr_token))
+    assert r.status_code == 200, r.text
     return csr_token, opp
 
 
@@ -108,9 +117,7 @@ def test_shortlist_directory_filters_by_opportunity(client):
     _, ngo1 = _eligible_ngo(client, "owner1@ngo.org", "Shanti Trust")
     client.post("/csr/opportunities/shortlist", json={"opportunity_id": opp1, "ngo_ids": [ngo1]}, headers=auth(csr_token))
 
-    csr_token2 = user_token(client, "lead2@foundation.org")
-    csr_org2 = client.post("/orgs", json={"name": "Other Foundation", "org_type": "CSR"},
-                           headers=auth(csr_token2)).json()["id"]
+    csr_token2, _csr_org2 = _verified_csr(client, "lead2@foundation.org", "Other Foundation")
     opp2 = client.post("/csr/opportunities", json=OPPORTUNITY, headers=auth(csr_token2)).json()["id"]
     client.post(f"/csr/opportunities/{opp2}/publish", headers=auth(csr_token2))
     _, ngo2 = _eligible_ngo(client, "owner2@ngo.org", "Other Trust")

@@ -31,6 +31,9 @@ interface ShortlistedOpportunity {
   proposal_status: string | null;
   can_submit_proposal: boolean;
   blockers: string[];
+  /** Which of the user's NGOs was shortlisted; a user can belong to more than one. */
+  ngo_org_id?: string | null;
+  ngo_org_name?: string | null;
 }
 
 const STATUS_TONE: Record<string, BadgeTone> = {
@@ -71,6 +74,8 @@ export default function NgoOpportunitiesPage() {
 
   if (loading) return <p className="text-muted">Loading invitations…</p>;
 
+  const spansSeveralNgos = new Set(items.map((i) => i.ngo_org_id)).size > 1;
+
   return (
     <div className="space-y-8">
       <PageHeader
@@ -93,13 +98,14 @@ export default function NgoOpportunitiesPage() {
       ) : (
         <div className="space-y-4">
           {items.map(item => (
-            <Card key={item.opportunity.id} className="space-y-3 p-6">
+            <Card key={`${item.opportunity.id}-${item.ngo_org_id ?? ''}`} className="space-y-3 p-6">
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0">
                   <h2 className="font-display text-lg font-semibold text-navy">{item.opportunity.title}</h2>
                   <p className="text-sm text-muted">
                     Shortlisted by {item.csr_org_name} on{' '}
                     {new Date(item.shortlisted_at).toLocaleDateString()}
+                    {spansSeveralNgos && item.ngo_org_name ? ` · for ${item.ngo_org_name}` : ''}
                   </p>
                 </div>
                 {item.proposal_status && (

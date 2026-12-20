@@ -2,7 +2,7 @@
 
 import { useRouter, useParams } from 'next/navigation';
 import { useState } from 'react';
-import { api } from '@/lib/api';
+import { api, ApiError } from '@/lib/api';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -21,7 +21,11 @@ export default function PublishPage() {
       await api(`/csr/opportunities/${params.id}/publish`, { method: 'POST' });
       router.push(`/csr/opportunities/${params.id}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to publish');
+      setError(
+        err instanceof ApiError && err.blockers.length > 0
+          ? `${err.message}: ${err.blockers.join('; ')}`
+          : err instanceof Error ? err.message : 'Failed to publish',
+      );
     } finally {
       setLoading(false);
     }

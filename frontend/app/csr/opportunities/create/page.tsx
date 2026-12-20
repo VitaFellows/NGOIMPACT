@@ -1,8 +1,9 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { api } from '@/lib/api';
+import type { Org } from '@/lib/types';
 import { PageHeader } from '@/components/ui/page-header';
 import { Card } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
@@ -13,6 +14,20 @@ export default function CreateOpportunityPage() {
   const router = useRouter();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  // The CSR organisation the opportunity belongs to. Sent explicitly: the API will not
+  // guess when the user manages more than one.
+  const [csrOrgs, setCsrOrgs] = useState<Org[]>([]);
+  const [orgId, setOrgId] = useState('');
+
+  useEffect(() => {
+    api<Org[]>('/orgs')
+      .then((orgs) => {
+        const csr = (orgs || []).filter((o) => o.org_type === 'CSR');
+        setCsrOrgs(csr);
+        if (csr.length === 1) setOrgId(csr[0].id);
+      })
+      .catch(() => setCsrOrgs([]));
+  }, []);
   const [formData, setFormData] = useState({
     title: '',
     description: '',
@@ -33,6 +48,7 @@ export default function CreateOpportunityPage() {
       const data = await api<{ id: string }>('/csr/opportunities', {
         method: 'POST',
         body: JSON.stringify({
+          ...(orgId ? { org_id: orgId } : {}),
           ...formData,
           sectors: formData.sectors.filter(s => s),
           geographies: formData.geographies.filter(g => g),
@@ -60,6 +76,23 @@ export default function CreateOpportunityPage() {
 
       <Card className="p-6">
         <form onSubmit={handleSubmit} className="space-y-6">
+          {csrOrgs.length > 1 && (
+            <div>
+              <label className="mb-2 block font-medium text-navy">Organisation</label>
+              <select
+                value={orgId}
+                onChange={e => setOrgId(e.target.value)}
+                required
+                className="w-full rounded-sm border border-line bg-[#FFFDF7] px-3 py-2 text-ink"
+              >
+                <option value="" disabled>Choose which organisation is offering this</option>
+                {csrOrgs.map(o => (
+                  <option key={o.id} value={o.id}>{o.name}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
           <div>
             <label className="mb-2 block font-medium text-navy">Title</label>
             <Input
