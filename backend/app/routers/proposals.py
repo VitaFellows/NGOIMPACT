@@ -602,6 +602,16 @@ Return ONLY a JSON object with these exact keys, no markdown, no commentary:
 # half, and the amounts are checked against the confirmed commitment rather than trusted.
 
 
+# The NGO's half of a milestone's life, in order. Progress only moves forward: a reported
+# step is a fact the funder has seen, so it is never un-reported. VERIFIED follows
+# COMPLETED and is set only by the funder (verify_delivery_milestone).
+NGO_MILESTONE_PROGRESS = ("PENDING", "IN_PROGRESS", "COMPLETED")
+
+# A commitment in this state is the funder's agreement to the approved proposal. The
+# delivery plan the NGO declares against it is the agreed plan from then on.
+AGREED_COMMITMENT = "CONFIRMED"
+
+
 def _milestone_out(m: DeliveryMilestone) -> DeliveryMilestoneOut:
     return DeliveryMilestoneOut(
         id=m.id,
@@ -699,9 +709,11 @@ def set_delivery_milestones(
 ) -> list[DeliveryMilestoneOut]:
     """The NGO declares its delivery plan against an approved proposal.
 
-    Replaces the existing plan, which is only allowed while no milestone has been reported
-    complete -- once the CSR has started watching progress, the plan it agreed to cannot
-    be rewritten underneath it.
+    The plan is declared once, against the funder's confirmed commitment, and from then on
+    it is the agreed plan the funder watches. Replacing it would need a new agreement with
+    the funder, which the platform does not offer yet, so a second declaration is refused
+    with 409. A plan may only be replaced while the commitment is not yet confirmed and no
+    work has been reported against it.
     """
     proposal = db.get(Proposal, proposal_id)
     if proposal is None:
@@ -716,6 +728,13 @@ def set_delivery_milestones(
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             "Work has already been reported against this plan. Milestones can no longer be replaced.",
+        )
+    if existing and commitment.status == AGREED_COMMITMENT:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This delivery plan was declared against the funder's confirmed commitment and is "
+            "now the agreed plan. Changing it needs a new agreement with the funder, which is "
+            "not available yet. Raise the change with the funder in the proposal messages.",
         )
 
     total = sum(m.amount_minor for m in payload.milestones)
@@ -768,7 +787,12 @@ def update_delivery_milestone(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DeliveryMilestoneOut:
-    """The NGO reports progress. Only the NGO moves a milestone to IN_PROGRESS/COMPLETED."""
+    """The NGO reports progress. Only the NGO moves a milestone to IN_PROGRESS/COMPLETED.
+
+    Progress only moves forward, PENDING to IN_PROGRESS to COMPLETED. Sending the current
+    status again is allowed, for example to attach evidence. Moving a milestone back is
+    refused with 409: un-reporting work would also reopen the plan for replacement.
+    """
     milestone = db.get(DeliveryMilestone, milestone_id)
     if milestone is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Milestone not found")
@@ -779,18 +803,28 @@ def update_delivery_milestone(
             status.HTTP_409_CONFLICT, "This milestone has been verified by the funder and is final."
         )
 
-    if payload.evidence_url is not None:
-        milestone.evidence_url = payload.evidence_url.strip() or None
-
     if payload.status is not None:
-        if payload.status not in ("PENDING", "IN_PROGRESS", "COMPLETED"):
+        if payload.status not in NGO_MILESTONE_PROGRESS:
             raise HTTPException(
                 status.HTTP_422_UNPROCESSABLE_ENTITY,
                 "Status must be PENDING, IN_PROGRESS or COMPLETED. Only the funder marks a "
                 "milestone VERIFIED.",
             )
+        if NGO_MILESTONE_PROGRESS.index(payload.status) < NGO_MILESTONE_PROGRESS.index(milestone.status):
+            raise HTTPException(
+                status.HTTP_409_CONFLICT,
+                f"This milestone is already {milestone.status} and cannot move back to "
+                f"{payload.status}. Progress on the agreed plan only moves forward; a "
+                "correction needs a new agreement with the funder, which is not available yet.",
+            )
+
+    if payload.evidence_url is not None:
+        milestone.evidence_url = payload.evidence_url.strip() or None
+
+    if payload.status is not None and payload.status != milestone.status:
         milestone.status = payload.status
-        milestone.completed_at = datetime.now(UTC) if payload.status == "COMPLETED" else None
+        if payload.status == "COMPLETED":
+            milestone.completed_at = datetime.now(UTC)
 
     milestone.updated_at = datetime.now(UTC)
     db.flush()

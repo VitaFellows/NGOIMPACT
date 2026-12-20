@@ -2,11 +2,16 @@ import hashlib
 import json
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 
 from app.context import correlation_id
 from app.models import AuditEvent
+
+# Key of the Postgres advisory lock that serializes appends to the audit hash chain. The
+# value only has to be a fixed bigint that nothing else in the database uses; it spells
+# "ImpaAudt" in ASCII so it is recognisable in pg_locks.
+AUDIT_CHAIN_LOCK_KEY = 0x496D706141756474
 
 
 def _row_hash(
@@ -68,8 +73,17 @@ def record_audit(
     GET /admin/audit/verify). Looking up the previous hash by `seq` rather than
     `occurred_at` keeps the chain correct even when two audit rows are staged within the
     same transaction (flush below makes the first visible to the lookup for the second).
+
+    The read of the previous hash and the insert are serialized across transactions by a
+    transaction-scoped advisory lock, taken before the read. Without it, two concurrent
+    transactions under READ COMMITTED both read the same latest row_hash and both chain
+    to it, forking the chain so that GET /admin/audit/verify reports a break. Postgres
+    releases the lock when the caller's transaction commits or rolls back, so the next
+    writer reads a previous hash that includes this row. Taking it again in the same
+    transaction (a second audit row) is a no-op re-entry, not a deadlock.
     """
     details = details or {}
+    db.execute(text("SELECT pg_advisory_xact_lock(CAST(:key AS bigint))"), {"key": AUDIT_CHAIN_LOCK_KEY})
     occurred_at = datetime.now(UTC)
     prev_hash = db.scalar(select(AuditEvent.row_hash).order_by(AuditEvent.seq.desc()).limit(1))
     row_hash = _row_hash(

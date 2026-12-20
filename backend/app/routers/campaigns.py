@@ -11,7 +11,7 @@ from annotated_types import MinLen
 
 from app.audit import record_audit
 from app.db import get_db
-from app.deps import get_current_user, require_membership
+from app.deps import get_current_user, is_member, require_membership, require_platform_admin
 from app.models import (
     Campaign,
     CampaignMilestone,
@@ -43,6 +43,11 @@ from app.services.website_extractor import fetch_website
 router = APIRouter(tags=["campaigns"])
 
 MANAGE = frozenset({Role.OWNER, Role.ADMIN})
+
+# A campaign enters the admin queue from a draft, or again once the NGO has addressed a
+# change request. Every admin decision below is only taken on a campaign in PENDING_REVIEW.
+SUBMITTABLE = ("DRAFT", "CHANGES_REQUESTED")
+AWAITING_REVIEW = "PENDING_REVIEW"
 
 
 # NGO Campaign Routes
@@ -176,6 +181,15 @@ def update_campaign(
     campaign.hero_image_url = payload.hero_image_url
     campaign.last_update_at = datetime.now(UTC)
 
+    record_audit(
+        db,
+        action="campaign.updated",
+        resource_type="campaign",
+        resource_id=campaign.id,
+        actor_user_id=user.id,
+        org_id=campaign.ngo_id,
+        details={"status": campaign.status},
+    )
     db.commit()
     return _campaign_out(db, campaign)
 
@@ -186,25 +200,23 @@ def submit_campaign_for_review(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Submit campaign for admin review."""
+    """Submit a campaign for admin review, or resubmit it after changes were requested.
+
+    Submitting starts the publication workflow and freezes the draft against edits, so it
+    takes the same OWNER/ADMIN role as every other campaign write. Non-members get 404.
+    """
     campaign = db.get(Campaign, campaign_id)
     if campaign is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
+    require_membership(db, user, campaign.ngo_id, allowed_roles=MANAGE)
 
-    if campaign.status != "DRAFT":
+    if campaign.status not in SUBMITTABLE:
         raise HTTPException(
-            status.HTTP_403_FORBIDDEN,
-            "Only DRAFT campaigns can be submitted for review",
+            status.HTTP_409_CONFLICT,
+            f"A campaign that is {campaign.status} cannot be submitted for review",
         )
 
-    ngo_org = db.scalar(
-        select(Organization)
-        .join(Membership)
-        .where(Membership.user_id == user.id, Organization.org_type == OrgType.NGO)
-    )
-    if ngo_org is None or campaign.ngo_id != ngo_org.id:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Cannot submit this campaign")
-
+    previous = campaign.status
     campaign.status = "PENDING_REVIEW"
 
     # Create review record if not exists
@@ -212,8 +224,7 @@ def submit_campaign_for_review(
     if not existing_review:
         review = CampaignReview(campaign_id=campaign.id)
         db.add(review)
-
-    db.commit()
+    db.flush()
 
     record_audit(
         db,
@@ -221,8 +232,10 @@ def submit_campaign_for_review(
         resource_type="campaign",
         resource_id=campaign.id,
         actor_user_id=user.id,
-        org_id=ngo_org.id,
+        org_id=campaign.ngo_id,
+        details={"from": previous, "to": campaign.status},
     )
+    db.commit()
 
     return {"campaign_id": campaign.id, "status": "PENDING_REVIEW"}
 
@@ -386,10 +399,11 @@ def get_pending_campaigns(
 
     campaigns = db.scalars(
         select(Campaign)
-        .where(Campaign.status == "PENDING_REVIEW")
+        .where(Campaign.status == AWAITING_REVIEW)
         .order_by(Campaign.created_at.asc())
     ).all()
-    return [_campaign_out(db, c) for c in campaigns]
+    # Campaigns of the reviewer's own organizations are excluded, so the queue never offers a conflicted action.
+    return [_campaign_out(db, c) for c in campaigns if not is_member(db, user, c.ngo_id)]
 
 
 @router.get("/admin/campaigns/{campaign_id}/review", response_model=CampaignReviewOut)
@@ -409,42 +423,62 @@ def get_campaign_review(
     return _review_out(review)
 
 
-@router.post("/admin/campaigns/{campaign_id}/approve")
-def approve_campaign(
-    campaign_id: str,
-    user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> dict:
-    """Approve a campaign and make it LIVE."""
-    if not user.is_platform_admin:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Admin access required")
-
+def _campaign_for_review(db: Session, admin: User, campaign_id: str) -> Campaign:
+    """Load a campaign an admin is about to decide, applying the checks every admin review
+    applies: a reviewer cannot decide on an organization they belong to (403), and only a
+    campaign awaiting review can be decided (409).
+    """
     campaign = db.get(Campaign, campaign_id)
     if campaign is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
+    if is_member(db, admin, campaign.ngo_id):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You cannot review a campaign from an organization you belong to")
+    if campaign.status != AWAITING_REVIEW:
+        raise HTTPException(status.HTTP_409_CONFLICT, f"This campaign is {campaign.status}, not awaiting review")
+    return campaign
 
-    campaign.status = "LIVE"
-    campaign.verification_status = "APPROVED"
-    campaign.verified_by_user_id = user.id
-    campaign.verified_at = datetime.now(UTC)
-    campaign.published_at = datetime.now(UTC)
 
+def _record_decision(db: Session, admin: User, campaign: Campaign, decision: str, reason: str | None) -> None:
     review = db.scalar(select(CampaignReview).where(CampaignReview.campaign_id == campaign.id))
     if review:
-        review.admin_user_id = user.id
-        review.admin_decision = "APPROVED"
+        review.admin_user_id = admin.id
+        review.admin_decision = decision
         review.admin_review_at = datetime.now(UTC)
+        if decision == "REJECTED":
+            review.admin_notes = reason
+        elif decision == "CHANGES_REQUESTED":
+            review.admin_changes_requested = reason
 
-    db.commit()
+
+@router.post("/admin/campaigns/{campaign_id}/approve")
+def approve_campaign(
+    campaign_id: str,
+    admin: User = Depends(require_platform_admin),
+    db: Session = Depends(get_db),
+) -> dict:
+    """Approve a campaign awaiting review and make it LIVE."""
+    campaign = _campaign_for_review(db, admin, campaign_id)
+
+    previous = campaign.status
+    now = datetime.now(UTC)
+    campaign.status = "LIVE"
+    campaign.verification_status = "APPROVED"
+    campaign.verified_by_user_id = admin.id
+    campaign.verified_at = now
+    campaign.published_at = now
+    _record_decision(db, admin, campaign, "APPROVED", None)
+    db.flush()
 
     record_audit(
         db,
         action="campaign.approved",
         resource_type="campaign",
         resource_id=campaign.id,
-        actor_user_id=user.id,
+        actor_user_id=admin.id,
         org_id=campaign.ngo_id,
+        details={"from": previous, "to": campaign.status},
     )
+    db.commit()
 
     return {"campaign_id": campaign.id, "status": "LIVE"}
 
@@ -453,40 +487,34 @@ def approve_campaign(
 def reject_campaign(
     campaign_id: str,
     payload: CampaignApprovalIn,
-    user: User = Depends(get_current_user),
+    admin: User = Depends(require_platform_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Reject a campaign with reason."""
-    if not user.is_platform_admin:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Admin access required")
+    """Reject a campaign awaiting review. A rejection requires a reason."""
+    campaign = _campaign_for_review(db, admin, campaign_id)
+    reason = (payload.reason or "").strip()
+    if not reason:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "A rejection requires a reason")
 
-    campaign = db.get(Campaign, campaign_id)
-    if campaign is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
-
+    previous = campaign.status
     campaign.status = "REJECTED"
     campaign.verification_status = "REJECTED"
-    campaign.verified_by_user_id = user.id
+    campaign.verified_by_user_id = admin.id
     campaign.verified_at = datetime.now(UTC)
-    campaign.rejection_reason = payload.reason or ""
-
-    review = db.scalar(select(CampaignReview).where(CampaignReview.campaign_id == campaign.id))
-    if review:
-        review.admin_user_id = user.id
-        review.admin_decision = "REJECTED"
-        review.admin_review_at = datetime.now(UTC)
-        review.admin_notes = payload.reason
-
-    db.commit()
+    campaign.rejection_reason = reason
+    _record_decision(db, admin, campaign, "REJECTED", reason)
+    db.flush()
 
     record_audit(
         db,
         action="campaign.rejected",
         resource_type="campaign",
         resource_id=campaign.id,
-        actor_user_id=user.id,
+        actor_user_id=admin.id,
         org_id=campaign.ngo_id,
+        details={"from": previous, "to": campaign.status, "reason": reason},
     )
+    db.commit()
 
     return {"campaign_id": campaign.id, "status": "REJECTED"}
 
@@ -495,39 +523,33 @@ def reject_campaign(
 def request_changes(
     campaign_id: str,
     payload: CampaignApprovalIn,
-    user: User = Depends(get_current_user),
+    admin: User = Depends(require_platform_admin),
     db: Session = Depends(get_db),
 ) -> dict:
-    """Request NGO to make changes to campaign."""
-    if not user.is_platform_admin:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Admin access required")
+    """Send a campaign awaiting review back to the NGO. Requesting changes requires a reason."""
+    campaign = _campaign_for_review(db, admin, campaign_id)
+    reason = (payload.reason or "").strip()
+    if not reason:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Requesting changes requires a reason")
 
-    campaign = db.get(Campaign, campaign_id)
-    if campaign is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
-
+    previous = campaign.status
     campaign.status = "CHANGES_REQUESTED"
-    campaign.admin_notes = payload.reason or ""
-
-    review = db.scalar(select(CampaignReview).where(CampaignReview.campaign_id == campaign.id))
-    if review:
-        review.admin_user_id = user.id
-        review.admin_decision = "CHANGES_REQUESTED"
-        review.admin_review_at = datetime.now(UTC)
-        review.admin_changes_requested = payload.reason
-
-    db.commit()
+    campaign.admin_notes = reason
+    _record_decision(db, admin, campaign, "CHANGES_REQUESTED", reason)
+    db.flush()
 
     record_audit(
         db,
         action="campaign.changes_requested",
         resource_type="campaign",
         resource_id=campaign.id,
-        actor_user_id=user.id,
+        actor_user_id=admin.id,
         org_id=campaign.ngo_id,
+        details={"from": previous, "to": campaign.status, "reason": reason},
     )
+    db.commit()
 
-    return {"campaign_id": campaign.id, "status": "CHANGES_REQUESTED", "requested": payload.reason}
+    return {"campaign_id": campaign.id, "status": "CHANGES_REQUESTED", "requested": reason}
 
 
 # Helpers
