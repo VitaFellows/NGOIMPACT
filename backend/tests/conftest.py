@@ -59,6 +59,16 @@ def clean_tables():
 
 
 @pytest.fixture(autouse=True)
+def reset_rate_limits():
+    """Rate-limit counters live in process memory; every test starts with a clean slate."""
+    from app.ratelimit import limiter
+
+    limiter.reset()
+    yield
+    limiter.reset()
+
+
+@pytest.fixture(autouse=True)
 def fake_geocoder(monkeypatch):
     """Profile saves call out to Nominatim to geocode each geography entry. Tests never hit the
     real service: this gives every query the same fixed point, which is enough for every test

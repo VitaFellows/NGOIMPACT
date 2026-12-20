@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     # (e.g. Render's free tier). Unset by default -- the endpoint refuses every request until an
     # operator deliberately sets this in the host's environment, never through the app itself.
     admin_bootstrap_token: str | None = None
+    # Number of proxies you control in front of the API (Render's router, the Next.js rewrite).
+    # Rate limiting reads the client IP from that position, counted from the right, in
+    # X-Forwarded-For. 0 (default) uses the TCP peer and ignores the header. See app/ratelimit.py.
+    trusted_proxy_hops: int = 0
 
 
 settings = Settings()
