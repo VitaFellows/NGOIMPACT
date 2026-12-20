@@ -34,6 +34,8 @@ The raw report is not in the repository.
 - Audit rows are staged before the commit of the action they record (`record_audit` never commits).
 - CI runs the backend tests, `alembic check`, and the frontend typecheck and build. A model change without a
   migration fails the build.
+- Before a release, run `pip-audit` against the backend environment and `npm audit signatures` in
+  `frontend/`. On 2026-12-20 both were clean.
 
 ## Findings
 
@@ -115,6 +117,10 @@ The fixes above turned up these as well. Each is fixed and tested.
 - **Recurring donations:** pause, resume and cancel are limited to the donor or an admin, and pause and
   resume are audited.
 - **Models now match the released migrations,** so `alembic check` passes and runs in CI.
+- **Dev and build tools.** pytest is now `>=9.0.3,<10` (PYSEC-2026-1845, a predictable temp directory
+  on shared hosts). The setuptools build requirement is now `>=84.1.0` (GHSA-xmj3-9gf7-h52w, Windows only).
+  `backend/requirements.lock.txt` was refreshed from the tested environment. It is a reference snapshot;
+  installs use `pyproject.toml`.
 
 ## Before going live (configuration, not code)
 
