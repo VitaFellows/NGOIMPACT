@@ -61,7 +61,8 @@ def test_lockout_lifts_when_the_window_resets(client, monkeypatch):
     register(client, "ada@example.org")
     _fail(client, "ada@example.org", LOGIN_FAILURE_LIMIT)
     assert _login(client, "ada@example.org").status_code == 429
-    clock[0] += 15 * 60
+    # Step past the boundary: (t + 900) - t can round to 899.99... in floating point.
+    clock[0] += 15 * 60 + 1
     assert _login(client, "ada@example.org").status_code == 200
 
 
