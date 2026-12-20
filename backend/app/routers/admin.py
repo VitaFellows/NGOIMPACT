@@ -140,6 +140,8 @@ def request_review(
     org = db.get(Organization, org_id)
     if org is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Organization not found")
+    if is_member(db, admin, org_id):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You cannot review an organization you belong to")
     if org.verification_status == VerificationStatus.PENDING:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
@@ -172,10 +174,15 @@ def dismiss_review(
 ) -> OrgOut:
     """Close out a flagged review without issuing a new decision -- the admin looked and
     the existing verification_status still stands.
+
+    Dismissing is a review outcome, so it carries the same conflict rule as a decision: a
+    reviewer cannot close a review flagged against an organization they belong to.
     """
     org = db.get(Organization, org_id)
     if org is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Organization not found")
+    if is_member(db, admin, org_id):
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "You cannot review an organization you belong to")
     if org.review_due_at is None:
         raise HTTPException(status.HTTP_409_CONFLICT, "No review is pending for this organization")
 
@@ -1165,10 +1172,30 @@ def reorder_shortlist(
     uses -- the only difference is who acted and the audit action name, so an admin-driven
     revision is indistinguishable from a CSR one except by `selected_by_user_id` and this
     audit trail.
+
+    An admin who belongs to the CSR that owns the opportunity, or to any NGO on the
+    current or the proposed shortlist, has a stake in the outcome and is refused, as in
+    every other admin decision.
     """
     opp = db.get(Opportunity, opp_id)
     if opp is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Opportunity not found")
+    if is_member(db, admin, opp.org_id):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "You cannot reorder the shortlist of an opportunity your organization owns"
+        )
+    current_ngo_ids = {
+        ngo_id
+        for sl in db.scalars(
+            select(Shortlist).where(Shortlist.opportunity_id == opp.id, Shortlist.is_current == True)
+        )
+        for ngo_id in (sl.ngo_ids or [])
+    }
+    if any(is_member(db, admin, ngo_id) for ngo_id in current_ngo_ids | set(payload.ngo_ids)):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "You cannot reorder a shortlist that includes, or would include, an organization you belong to",
+        )
 
     shortlist = create_shortlist_revision(
         db, opp, payload.ngo_ids, admin.id, action="shortlist.reordered_by_admin"
