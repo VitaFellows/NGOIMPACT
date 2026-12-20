@@ -222,9 +222,7 @@ def create_donation(
     public amount_raised or donation_count. Those move only when a payment completes
     (app.routers.payments). Nothing completes a campaign donation record today.
     """
-    campaign = db.get(Campaign, campaign_id)
-    if campaign is None or campaign.status != "LIVE":
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
+    campaign = _public_campaign_or_404(db, campaign_id)
 
     # Verify donation type exists and belongs to this campaign
     donation_type = db.get(DonationType, payload.donation_type_id)
@@ -275,9 +273,7 @@ def create_anonymous_donation(
 ) -> CampaignDonationOut:
     """Create a donation without logging in. A PENDING pledge, like create_donation: it
     leaves the campaign's amount_raised and donation_count unchanged."""
-    campaign = db.get(Campaign, campaign_id)
-    if campaign is None or campaign.status != "LIVE":
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
+    campaign = _public_campaign_or_404(db, campaign_id)
 
     # Verify donation type
     donation_type = db.get(DonationType, payload.donation_type_id)

@@ -13,6 +13,7 @@ from app.audit import record_audit
 from app.db import get_db
 from app.deps import get_current_user, get_current_user_optional
 from app.domain.receipts import send_payment_confirmation_and_certificate
+from app.domain.visibility import public_campaign
 from app.models import Campaign, Payment, RecurringDonation, User
 from app.schemas import (
     PaymentInitiateIn, PaymentInitiateOut, PaymentOut, PaymentVerifyIn,
@@ -72,6 +73,29 @@ def _verify_razorpay_signature(order_id: str, payment_id: str, signature: str) -
     return signature == expected_signature
 
 
+def _count_completed_payment(db: Session, payment: Payment) -> Campaign | None:
+    """Add a completed payment to its campaign's public totals.
+
+    The increment is done in SQL (amount_raised = amount_raised + x), not read-modify-write
+    in Python, so two payments completing at once cannot lose one of the additions.
+    """
+    campaign = db.get(Campaign, payment.campaign_id)
+    if campaign is not None:
+        campaign.donation_count = Campaign.donation_count + 1
+        campaign.amount_raised = Campaign.amount_raised + payment.amount_minor
+        db.flush()
+    return campaign
+
+
+def _payment_for_viewer_or_404(db: Session, payment_id: str, viewer: User) -> Payment:
+    """The payment, if the viewer is its signed-in donor or a platform admin; otherwise 404."""
+    payment = db.get(Payment, payment_id)
+    is_donor = payment is not None and payment.donor_user_id is not None and payment.donor_user_id == viewer.id
+    if payment is None or not (is_donor or viewer.is_platform_admin):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Payment not found")
+    return payment
+
+
 @router.post("/initiate", response_model=PaymentInitiateOut, status_code=status.HTTP_201_CREATED)
 def initiate_payment(
     payload: PaymentInitiateIn,
@@ -82,16 +106,11 @@ def initiate_payment(
 
     Returns Razorpay order ID and payment details for frontend to complete payment.
     """
-    # Verify campaign exists
-    campaign = db.get(Campaign, payload.campaign_id)
+    # Only a campaign the public may see takes money: LIVE, from a verified, published NGO.
+    # Anything else is the same 404 as an unknown campaign.
+    campaign = public_campaign(db, payload.campaign_id)
     if campaign is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
-
-    if campaign.status != "LIVE":
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "This campaign is not live yet. Payments can only be initiated for admin-approved, live campaigns.",
-        )
 
     # Validate amount
     if payload.amount_minor < 10000:  # Minimum ₹100
@@ -152,8 +171,9 @@ def verify_payment(
     db: Session = Depends(get_db),
 ) -> PaymentOut:
     """Verify and complete a payment after Razorpay confirmation."""
-    # Get payment record
-    payment = db.get(Payment, payload.payment_id)
+    # Locked, so this and a gateway webhook for the same payment cannot both complete it
+    # and count it twice: the second waits, then sees it is no longer INITIATED.
+    payment = db.get(Payment, payload.payment_id, with_for_update=True)
     if payment is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Payment not found")
 
@@ -173,11 +193,7 @@ def verify_payment(
     payment.gateway_signature = payload.signature
     payment.completed_at = datetime.now(UTC)
 
-    # Get campaign to update statistics
-    campaign = db.get(Campaign, payment.campaign_id)
-    if campaign:
-        campaign.donation_count += 1
-        campaign.amount_raised += payment.amount_minor
+    campaign = _count_completed_payment(db, payment)
 
     # Audit is staged in the same transaction as the payment, then committed together.
     record_audit(
@@ -267,9 +283,9 @@ def payment_webhook(
         payment_id = payload.payload.get("payment_id", {}).get("id")
 
         # Find and update payment
-        payment = db.query(Payment).filter(
-            Payment.gateway_order_id == order_id
-        ).first()
+        payment = db.scalar(
+            select(Payment).where(Payment.gateway_order_id == order_id).with_for_update()
+        )
 
         if payment and payment.status != "COMPLETED":
             previous_status = payment.status
@@ -277,10 +293,7 @@ def payment_webhook(
             payment.gateway_payment_id = payment_id
             payment.completed_at = datetime.now(UTC)
 
-            campaign = db.get(Campaign, payment.campaign_id)
-            if campaign:
-                campaign.donation_count += 1
-                campaign.amount_raised += payment.amount_minor
+            campaign = _count_completed_payment(db, payment)
 
             _record_webhook_audit(
                 db,
@@ -303,9 +316,9 @@ def payment_webhook(
         order_id = payload.payload.get("order_id", {}).get("id")
         error = payload.payload.get("error", {})
 
-        payment = db.query(Payment).filter(
-            Payment.gateway_order_id == order_id
-        ).first()
+        payment = db.scalar(
+            select(Payment).where(Payment.gateway_order_id == order_id).with_for_update()
+        )
 
         # A completed payment stays completed: a late or replayed failure must not undo it,
         # since a later payment.authorized would then credit the campaign a second time.
@@ -363,12 +376,15 @@ def payment_webhook(
 @router.get("/donation/{payment_id}", response_model=PaymentOut)
 def get_payment(
     payment_id: str,
+    viewer: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> PaymentOut:
-    """Get payment details."""
-    payment = db.get(Payment, payment_id)
-    if payment is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Payment not found")
+    """A payment's details, including the donor's name and email.
+
+    Only the payment's signed-in donor or a platform admin may read it; anyone else, signed
+    in or not, gets the same 404 as an unknown payment.
+    """
+    payment = _payment_for_viewer_or_404(db, payment_id, viewer)
 
     return PaymentOut(
         id=payment.id,
@@ -394,16 +410,10 @@ def create_recurring_donation(
     db: Session = Depends(get_db),
 ) -> RecurringDonationOut:
     """Create a recurring donation subscription."""
-    # Verify campaign exists
-    campaign = db.get(Campaign, payload.campaign_id)
+    # Same gate as a one-off payment: only a campaign the public may see.
+    campaign = public_campaign(db, payload.campaign_id)
     if campaign is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
-
-    if campaign.status != "LIVE":
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            "This campaign is not live yet. Recurring donations can only be created for admin-approved, live campaigns.",
-        )
 
     # Validate amount
     if payload.amount_minor < 10000:  # Minimum ₹100

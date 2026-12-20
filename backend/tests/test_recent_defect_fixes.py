@@ -31,7 +31,10 @@ D7 - create_anonymous_donation called record_audit() without the required actor_
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import AuditEvent, CampaignDonation, CampaignMilestone, DonationType, Payment, RecurringDonation, User
+from app.models import (
+    AuditEvent, Campaign, CampaignDonation, CampaignMilestone, DonationType, NgoProfile, Organization, Payment,
+    ProfileStatus, RecurringDonation, User, VerificationStatus,
+)
 from tests.helpers import auth, login, make_platform_admin, user_token
 
 GOOD_CAMPAIGN = {
@@ -87,6 +90,16 @@ def _live_campaign(client, token) -> str:
     r = client.post(f"/admin/campaigns/{campaign_id}/approve", headers=auth(admin))
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "LIVE"
+    # Money and donations go only to a public NGO's campaign: verified, profile published.
+    with SessionLocal() as db:
+        org_id = db.get(Campaign, campaign_id).ngo_id
+        db.get(Organization, org_id).verification_status = VerificationStatus.APPROVED
+        profile = db.scalar(select(NgoProfile).where(NgoProfile.org_id == org_id))
+        if profile is None:
+            profile = NgoProfile(org_id=org_id)
+            db.add(profile)
+        profile.status = ProfileStatus.PUBLISHED
+        db.commit()
     return campaign_id
 
 
@@ -410,7 +423,8 @@ def test_payment_initiate_rejected_for_draft_campaign(client):
               "donor_email": "donor@example.com", "amount_minor": 50_000},
         headers=auth(donor),
     )
-    assert r.status_code == 422, r.text
+    # A campaign the public cannot see is the same 404 as an unknown one.
+    assert r.status_code == 404, r.text
 
 
 def test_payment_initiate_rejected_for_pending_review_campaign(client):
@@ -425,7 +439,8 @@ def test_payment_initiate_rejected_for_pending_review_campaign(client):
               "donor_email": "donor@example.com", "amount_minor": 50_000},
         headers=auth(donor),
     )
-    assert r.status_code == 422, r.text
+    # A campaign the public cannot see is the same 404 as an unknown one.
+    assert r.status_code == 404, r.text
 
 
 def test_payment_initiate_succeeds_for_live_campaign(client):
@@ -472,7 +487,8 @@ def test_recurring_donation_rejected_for_non_live_campaign(client):
               "donor_email": "donor@example.com", "amount_minor": 50_000, "frequency": "MONTHLY"},
         headers=auth(donor),
     )
-    assert r.status_code == 422, r.text
+    # A campaign the public cannot see is the same 404 as an unknown one.
+    assert r.status_code == 404, r.text
 
 
 def test_recurring_donation_succeeds_for_live_campaign(client):

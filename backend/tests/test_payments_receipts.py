@@ -4,8 +4,8 @@ from sqlalchemy import select
 
 from app.db import SessionLocal
 from app.models import (
-    Campaign, Document, DocumentReviewDecision, DocumentType, EmailQueue, Organization, ReviewStatus, SentEmail,
-    TaxReceipt, User, VerificationStatus,
+    Campaign, Document, DocumentReviewDecision, DocumentType, EmailQueue, NgoProfile, Organization, ProfileStatus,
+    ReviewStatus, SentEmail, TaxReceipt, User, VerificationStatus,
 )
 from app.routers import payments
 from tests.helpers import WEBHOOK_SECRET, auth, login, make_platform_admin, post_webhook, user_token
@@ -24,6 +24,8 @@ def _ngo_with_campaign(client) -> tuple[str, str]:
     )
     _make_80g_eligible(ngo_org, "owner@ngo.org")
     with SessionLocal() as db:
+        # Only a public NGO's campaign takes payments: verified (above) and profile published.
+        db.scalar(select(NgoProfile).where(NgoProfile.org_id == ngo_org)).status = ProfileStatus.PUBLISHED
         campaign = Campaign(
             ngo_id=ngo_org, title="Clean Water", description="Wells.", mission="Safe water.",
             beneficiary_description="300 households", impact_statement="Fewer illnesses.",

@@ -29,7 +29,11 @@ export default function ReceiptPage() {
         const data = await api<TaxReceiptData>(`/receipts/${receiptId}`);
         setReceipt(data);
       } catch (err) {
-        if (err instanceof ApiError && err.status === 404) {
+        if (err instanceof ApiError && err.status === 401) {
+          // A receipt carries the donor's PAN, so only the signed-in donor (or an admin) may see it.
+          router.replace("/login");
+          return;
+        } else if (err instanceof ApiError && err.status === 404) {
           setError("Receipt not found");
         } else {
           setError(err instanceof Error ? err.message : "Could not load receipt");
@@ -40,7 +44,7 @@ export default function ReceiptPage() {
     }
 
     loadReceipt();
-  }, [receiptId]);
+  }, [receiptId, router]);
 
   if (loading) {
     return <p className="text-muted">Loading receipt...</p>;

@@ -18,7 +18,7 @@ import asyncio
 import html
 from datetime import UTC, date, datetime
 
-from sqlalchemy import select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.audit import record_audit
@@ -38,6 +38,10 @@ from app.models import (
     TaxReceipt,
     VerificationStatus,
 )
+
+# Postgres advisory-lock key that serializes certificate issuance. Receipt numbers are
+# sequential per year, so two certificates issued at once must not both read the same count.
+_RECEIPT_ISSUE_LOCK = 80_801
 
 # Why a certificate was refused. Codes, so callers can word their own message.
 NOT_COMPLETED = "NOT_COMPLETED"
@@ -171,7 +175,13 @@ def _generate_tax_receipt(
     profile = db.scalar(select(NgoProfile).where(NgoProfile.org_id == ngo.id))
 
     year = datetime.now(UTC).year
-    count = db.query(TaxReceipt).filter(TaxReceipt.created_at >= datetime(year, 1, 1, tzinfo=UTC)).count() + 1
+    count = (
+        db.scalar(
+            select(func.count()).select_from(TaxReceipt)
+            .where(TaxReceipt.created_at >= datetime(year, 1, 1, tzinfo=UTC))
+        )
+        + 1
+    )
     receipt = TaxReceipt(
         payment_id=payment.id,
         receipt_number=f"TR-{year}-{count:05d}",
@@ -204,7 +214,11 @@ def issue_tax_receipt(db: Session, payment: Payment, *, actor_user_id: str | Non
 
     Stages the receipt and its audit row in the caller's transaction; the caller commits.
     Raises CertificateRefused when no certificate may be issued.
+
+    Holds a transaction-scoped lock until the caller commits, so concurrent issuance can
+    neither number two certificates alike nor issue two for one payment.
     """
+    db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": _RECEIPT_ISSUE_LOCK})
     existing = db.scalar(select(TaxReceipt).where(TaxReceipt.payment_id == payment.id))
     if existing is not None:
         return existing
@@ -275,31 +289,44 @@ def send_payment_confirmation_and_certificate(db: Session, payment: Payment) -> 
     )
 
     if receipt is not None and receipt.email_sent_at is None:
-        cert_subject = EMAIL_TEMPLATES[EventType.TAX_RECEIPT_ISSUED]["subject"].format(ngo_name=_one_line(ngo_name))
-        cert_text = (
-            f"Your 80G tax certificate {receipt.receipt_number} for your donation of "
-            f"{amount} to {ngo_name} is attached."
-        )
-        sent = _send_now(
-            db,
-            recipient_email=receipt.donor_email,
-            recipient_user_id=payment.donor_user_id,
-            event_type=EventType.TAX_RECEIPT_ISSUED,
-            subject=cert_subject,
-            html_body=_html(cert_text),
-            text_body=cert_text,
-        )
-        if sent:
-            receipt.email_sent_at = datetime.now(UTC)
-            record_audit(
-                db,
-                action="tax_receipt.email_sent",
-                resource_type="tax_receipt",
-                resource_id=receipt.id,
-                actor_user_id=payment.donor_user_id,
-                org_id=campaign.ngo_id if campaign else None,
-                details={"recipient_email": receipt.donor_email},
-            )
+        send_certificate_email(db, receipt, payment, actor_user_id=payment.donor_user_id)
 
     db.commit()
     return receipt
+
+
+def send_certificate_email(db: Session, receipt: TaxReceipt, payment: Payment, *, actor_user_id: str | None) -> bool:
+    """Email the donor their 80G certificate. True if the provider accepted it.
+
+    On success, marks the receipt emailed and stages the audit row; on failure, the failed
+    attempt stays recorded in the email queue and the receipt is left unmarked, so it can be
+    sent again. The caller commits.
+    """
+    campaign = db.get(Campaign, payment.campaign_id)
+    ngo_name = receipt.ngo_name
+    subject = EMAIL_TEMPLATES[EventType.TAX_RECEIPT_ISSUED]["subject"].format(ngo_name=_one_line(ngo_name))
+    body = (
+        f"Your 80G tax certificate {receipt.receipt_number} for your donation of "
+        f"{_rupees(receipt.amount_minor)} to {ngo_name} is attached."
+    )
+    sent = _send_now(
+        db,
+        recipient_email=receipt.donor_email,
+        recipient_user_id=payment.donor_user_id,
+        event_type=EventType.TAX_RECEIPT_ISSUED,
+        subject=subject,
+        html_body=_html(body),
+        text_body=body,
+    )
+    if sent:
+        receipt.email_sent_at = datetime.now(UTC)
+        record_audit(
+            db,
+            action="tax_receipt.email_sent",
+            resource_type="tax_receipt",
+            resource_id=receipt.id,
+            actor_user_id=actor_user_id,
+            org_id=campaign.ngo_id if campaign else None,
+            details={"recipient_email": receipt.donor_email},
+        )
+    return sent

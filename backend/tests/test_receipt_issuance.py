@@ -286,7 +286,28 @@ def test_eligible_ngo_and_verified_donor_get_a_certificate_on_payment(client):
 
 
 def test_no_certificate_for_an_ngo_the_platform_has_not_verified(client):
-    donor, payment_id = _paid_by_verified_donor(client, _ngo(client, verified=False))
+    # An unverified NGO's campaign takes no payments at all, so the case that reaches the
+    # certificate gate is an NGO whose verification was withdrawn while a payment was open.
+    org_id = _ngo(client)
+    donor = user_token(client, "donor@example.com")
+    _approve_pan("donor@example.com")
+    r = client.post(
+        "/payments/initiate",
+        json={"campaign_id": _campaign(org_id), "donor_name": "Demo Donor", "donor_email": "donor@example.com",
+              "amount_minor": 50_000},
+        headers=auth(donor),
+    )
+    assert r.status_code == 201, r.text
+    payment_id, order_id = r.json()["payment_id"], r.json()["order_id"]
+    with SessionLocal() as db:
+        db.get(Organization, org_id).verification_status = VerificationStatus.PENDING
+        db.commit()
+    r = client.post(
+        "/payments/verify",
+        json={"payment_id": payment_id, "order_id": order_id, "signature": "mock-signature"},
+        headers=auth(donor),
+    )
+    assert r.status_code == 200, r.text
     _assert_no_certificate_anywhere(client, donor, payment_id)
 
 
