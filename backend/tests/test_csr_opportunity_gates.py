@@ -81,7 +81,8 @@ def test_a_manager_of_two_csr_orgs_must_say_which_one(client):
     evil = _csr(client, attacker, "Evil Fund")
     r = client.post(f"/orgs/{evil}/members", json={"email": "manager@realfund.org", "role": "ADMIN"},
                     headers=auth(attacker))
-    assert r.status_code == 201, r.text
+    # 201 today; 202 once member adds stop revealing whether an account exists.
+    assert r.status_code in (201, 202), r.text
 
     r = client.post("/csr/opportunities", json=OPPORTUNITY, headers=auth(victim))
     assert r.status_code == 422, r.text

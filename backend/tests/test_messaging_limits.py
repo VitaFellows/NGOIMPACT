@@ -36,7 +36,8 @@ def test_a_donor_added_to_someone_elses_ngo_still_writes_to_staff_privately(clie
     # Nobody asks the donor before adding them.
     r = client.post(f"/orgs/{attacker_ngo}/members", json={"email": "asha@example.org", "role": "ADMIN"},
                     headers=auth(attacker))
-    assert r.status_code == 201, r.text
+    # 201 today; 202 once member adds stop revealing whether an account exists.
+    assert r.status_code in (201, 202), r.text
     admin = _staff(client)
 
     r = _open(client, donor, "My refund", "My card was charged twice.")
