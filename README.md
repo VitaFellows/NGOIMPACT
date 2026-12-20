@@ -216,6 +216,7 @@ Set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` and `RAZORPAY_WEBHOOK_SECRET` in th
 - `python -m pytest -q` (backend, 754 tests, a few minutes). Covers authentication, tenancy and roles, verification and reviews, public visibility, documents and uploads, projects, campaigns, donations, payments and webhooks, 80G receipts, proposals and commitments, delivery, messaging and the inbox, rate limits, safe website fetching, AI output guards, the audit chain, and database-level append-only enforcement.
 - `npm run typecheck` and `npm run build` (frontend). No automated browser tests yet.
 - CI (`.github/workflows/ci.yml`) runs the backend tests, `alembic check`, and the frontend typecheck and build.
+- The frontend build downloads its three fonts from Google Fonts (`next/font/google` in `app/layout.tsx`). A build that fails inside `next/font` with `Cannot read properties of null` is Google serving an unexpected font URL; rerun it. If it keeps happening, self-host the fonts with `next/font/local`.
 
 ## Known gaps (summary)
 
