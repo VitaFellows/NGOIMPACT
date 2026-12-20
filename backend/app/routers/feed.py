@@ -3,9 +3,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.db import get_db
+from app.deps import get_current_user
 from app.domain.feed import DEFAULT_RADIUS_KM, representative_point, score_item
 from app.domain.visibility import PUBLIC_NGO_FILTER
-from app.models import Campaign, NgoProfile, Organization, Project, ProjectStatus
+from app.models import Campaign, NgoProfile, Organization, Project, ProjectStatus, User
+from app.ratelimit import enforce, rate_limit_by_ip
 from app.schemas import FeedItemOut, GeocodeOut
 from app.services.geocoding import geocode
 
@@ -13,10 +15,32 @@ router = APIRouter(prefix="/feed", tags=["feed"])
 geocode_router = APIRouter(tags=["feed"])
 
 
-@geocode_router.get("/geocode", response_model=GeocodeOut)
-async def geocode_place(q: str = Query(min_length=1, max_length=200)) -> GeocodeOut:
+# Each lookup can cost one request to the public Nominatim service, which allows the whole
+# server one request per second (app.services.geocoding enforces that and caches results).
+# These limits keep any single caller from using up that shared allowance.
+GEOCODE_PER_IP_PER_MINUTE = 20
+GEOCODE_PER_USER_PER_HOUR = 60
+
+
+@geocode_router.get(
+    "/geocode",
+    response_model=GeocodeOut,
+    dependencies=[Depends(rate_limit_by_ip("geocode_ip", GEOCODE_PER_IP_PER_MINUTE, 60))],
+)
+async def geocode_place(
+    q: str = Query(min_length=1, max_length=200),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GeocodeOut:
     """Resolve a typed place to lat/lon, so the frontend can send coordinates to GET /feed
-    instead of re-geocoding on every feed request."""
+    instead of re-geocoding on every feed request.
+
+    Signed-in users only: the only caller is the donor feed, which already requires a
+    session, and an open relay would let anyone spend the platform's Nominatim allowance.
+    """
+    enforce("geocode_user", user.id, GEOCODE_PER_USER_PER_HOUR, 3600)
+    # The lookup may wait for its upstream slot; do not hold a pooled DB connection meanwhile.
+    db.close()
     point = await geocode(q)
     if point is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Could not find that place")

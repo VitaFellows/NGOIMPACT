@@ -128,8 +128,15 @@ export default function FeedPage() {
       const resolved = await api<{ lat: number; lon: number; display_name: string }>(`/geocode?q=${encodeURIComponent(q)}`);
       setLocation({ label: resolved.display_name, lat: resolved.lat, lon: resolved.lon });
       setLocationInput("");
-    } catch {
-      setLocationError(`Couldn't find "${q}". Try a city or state name.`);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 429) {
+        setLocationError("Too many location searches. Wait a minute, then try again.");
+      } else if (err instanceof ApiError && err.status === 401) {
+        clearToken();
+        router.replace("/login");
+      } else {
+        setLocationError(`Couldn't find "${q}". Try a city or state name.`);
+      }
     } finally {
       setLocationBusy(false);
     }
