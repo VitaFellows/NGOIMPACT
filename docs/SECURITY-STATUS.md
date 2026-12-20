@@ -34,8 +34,8 @@ The raw report is not in the repository.
 - Audit rows are staged before the commit of the action they record (`record_audit` never commits).
 - CI runs the backend tests, `alembic check`, and the frontend typecheck and build. A model change without a
   migration fails the build.
-- Before a release, run `pip-audit` against the backend environment and `npm audit signatures` in
-  `frontend/`. On 2026-12-20 both were clean.
+- Before a release, run `pip-audit` against the backend environment, and `npm audit` and
+  `npm audit signatures` in `frontend/`. New versions must be at least two weeks old (ADR-0002).
 
 ## Findings
 
@@ -121,6 +121,11 @@ The fixes above turned up these as well. Each is fixed and tested.
   on shared hosts). The setuptools build requirement is now `>=84.1.0` (GHSA-xmj3-9gf7-h52w, Windows only).
   `backend/requirements.lock.txt` was refreshed from the tested environment. It is a reference snapshot;
   installs use `pyproject.toml`.
+- **Next.js 15.5.26 to 15.5.29.** This clears seven advisories, including a critical one: remote code
+  execution through the image optimizer. It also fixes cross-client response disclosure in apps that forward
+  responses; this app forwards `/api/*` to the backend. 15.5.29 is the newest release that meets the
+  two-week rule. Move to 15.5.31 on or after 2026-12-29. This also completes the upgrade that ADR-0002 left
+  pending.
 
 ## Before going live (configuration, not code)
 
@@ -139,6 +144,10 @@ The fixes above turned up these as well. Each is fixed and tested.
 These were not findings of the review. They are recorded so nobody mistakes them for done.
 
 - **Session token in `sessionStorage`** rather than an HttpOnly cookie (ADR-0002).
+- **Two moderate npm advisories are accepted** (checked 2026-12-20). semver 7.8.5 (GHSA-rfgr-cjwv-66j6)
+  comes in through sharp, under next; the app never passes user input to it. postcss-selector-parser 6.1.4
+  (GHSA-rj75-hqrm-r3gf) comes in through tailwindcss and runs only at build time. Both are ReDoS
+  (CPU exhaustion from a crafted input), and `npm audit fix` clears them.
 - **Document storage is local disk.** There is no encryption at rest beyond filesystem permissions, no
   malware scanning, and no retention rule (ADR-0003, spec D9).
 - **Audit table owner can still drop the table.** Production needs a separate migration role (ADR-0003).
