@@ -23,7 +23,10 @@ export default function OrgPage() {
   const [email, setEmail] = useState("");
   const [role, setRole] = useState<Role>("MEMBER");
   const [addError, setAddError] = useState<string | null>(null);
+  const [addNotice, setAddNotice] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  const [leaveError, setLeaveError] = useState<string | null>(null);
+  const [leaving, setLeaving] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -62,14 +65,33 @@ export default function OrgPage() {
     e.preventDefault();
     setAdding(true);
     setAddError(null);
+    setAddNotice(null);
     try {
-      await api(`/orgs/${id}/members`, { method: "POST", body: JSON.stringify({ email, role }) });
+      // The reply is deliberately the same whether or not the email has an account.
+      const res = await api<{ message: string }>(`/orgs/${id}/members`, {
+        method: "POST",
+        body: JSON.stringify({ email, role }),
+      });
       setEmail("");
+      setAddNotice(res.message);
       await load();
     } catch (err) {
       setAddError(err instanceof Error ? err.message : "Could not add this member.");
     } finally {
       setAdding(false);
+    }
+  }
+
+  async function onLeave() {
+    if (!window.confirm("Leave this organization? You will lose access to it until someone adds you again.")) return;
+    setLeaving(true);
+    setLeaveError(null);
+    try {
+      await api(`/orgs/${id}/members/me`, { method: "DELETE" });
+      router.push("/dashboard");
+    } catch (err) {
+      setLeaveError(err instanceof Error ? err.message : "Could not leave this organization.");
+      setLeaving(false);
     }
   }
 
@@ -146,10 +168,32 @@ export default function OrgPage() {
               {addError}
             </p>
           )}
+          {addNotice && (
+            <p role="status" className="text-sm text-muted">
+              {addNotice}
+            </p>
+          )}
         </section>
       ) : (
         <p className="text-sm text-muted">Only owners and admins can change membership.</p>
       )}
+
+      <section aria-labelledby="leave-heading" className="space-y-3 border-t border-line pt-8">
+        <h2 id="leave-heading" className="text-lg font-semibold text-navy">
+          Leave this organization
+        </h2>
+        <p className="text-sm text-muted">
+          Removes only your own membership. An organization&apos;s last owner cannot leave; add another owner first.
+        </p>
+        <Button type="button" variant="danger" onClick={onLeave} disabled={leaving}>
+          {leaving ? "Leaving…" : "Leave organization"}
+        </Button>
+        {leaveError && (
+          <p role="alert" className="text-sm text-status-rejected">
+            {leaveError}
+          </p>
+        )}
+      </section>
     </div>
   );
 }

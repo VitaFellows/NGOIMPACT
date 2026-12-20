@@ -45,6 +45,16 @@ class OrgOut(BaseModel):
     review_reason: str | None = None
 
 
+class PublicOrgOut(BaseModel):
+    """An organization as anyone may see it: no reviewer or admin notes."""
+
+    id: str
+    name: str
+    org_type: OrgType
+    verification_status: VerificationStatus
+    verified_at: datetime | None = None
+
+
 class ReviewRequestIn(BaseModel):
     reason: str = Field(min_length=1, max_length=1000)
 
@@ -59,6 +69,12 @@ class MemberOut(BaseModel):
     email: str
     full_name: str
     role: Role
+
+
+class MemberAddAcceptedOut(BaseModel):
+    """The same reply whether or not the email has an account, so the caller learns nothing about it."""
+
+    message: str
 
 
 class VerificationDecisionIn(BaseModel):
