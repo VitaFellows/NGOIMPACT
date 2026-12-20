@@ -60,6 +60,32 @@ export function clearToken(): void {
   notifyAuthChanged();
 }
 
+/**
+ * Sign out: revoke this session on the server, then forget the token locally. Clearing only the
+ * local copy would leave the token valid on the server until it expires, so anyone holding a copy
+ * could keep using it. The local token is cleared even if the server call fails or times out.
+ * Never throws.
+ */
+export async function signOut(): Promise<void> {
+  const token = getToken();
+  if (token) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      await fetch(`${API_PREFIX}/auth/logout`, {
+        method: "POST",
+        headers: { Accept: "application/json", Authorization: `Bearer ${token}` },
+        signal: controller.signal,
+      });
+    } catch {
+      // Network error or timeout: the session then ends only when it expires server-side.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  clearToken();
+}
+
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers);
   headers.set("Accept", "application/json");

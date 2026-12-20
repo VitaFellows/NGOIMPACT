@@ -71,7 +71,7 @@ def test_admin_cannot_grant_owner_role(client):
     assert r.status_code == 403
 
 
-def test_admin_can_add_member_and_duplicate_is_rejected(client):
+def test_admin_can_add_member_and_a_duplicate_changes_nothing(client):
     owner = user_token(client, "owner@ngo.org")
     user_token(client, "admin@ngo.org")
     user_token(client, "staff@ngo.org")
@@ -79,17 +79,24 @@ def test_admin_can_add_member_and_duplicate_is_rejected(client):
     client.post(f"/orgs/{org['id']}/members", json={"email": "admin@ngo.org", "role": "ADMIN"}, headers=auth(owner))
     admin = login(client, "admin@ngo.org")
     r = client.post(f"/orgs/{org['id']}/members", json={"email": "staff@ngo.org", "role": "MEMBER"}, headers=auth(admin))
-    assert r.status_code == 201
-    again = client.post(f"/orgs/{org['id']}/members", json={"email": "staff@ngo.org", "role": "MEMBER"}, headers=auth(admin))
-    assert again.status_code == 409
+    assert r.status_code == 202
+    again = client.post(f"/orgs/{org['id']}/members", json={"email": "staff@ngo.org", "role": "ADMIN"}, headers=auth(admin))
+    assert again.status_code == 202
+    members = client.get(f"/orgs/{org['id']}/members", headers=auth(admin)).json()
+    assert [(m["email"], m["role"]) for m in members if m["email"] == "staff@ngo.org"] == [("staff@ngo.org", "MEMBER")]
 
 
-def test_adding_unregistered_email_is_explicit_not_silent(client):
+def test_add_member_reply_does_not_reveal_whether_the_email_has_an_account(client):
     owner = user_token(client, "owner@ngo.org")
+    register(client, "known@x.org", "Known Person")
     org = _create_org(client, owner)
-    r = client.post(f"/orgs/{org['id']}/members", json={"email": "nobody@x.org", "role": "MEMBER"}, headers=auth(owner))
-    assert r.status_code == 404
-    assert "No registered user" in r.json()["detail"]
+    url = f"/orgs/{org['id']}/members"
+    unknown = client.post(url, json={"email": "nobody@x.org", "role": "MEMBER"}, headers=auth(owner))
+    known = client.post(url, json={"email": "known@x.org", "role": "MEMBER"}, headers=auth(owner))
+    duplicate = client.post(url, json={"email": "known@x.org", "role": "MEMBER"}, headers=auth(owner))
+    assert unknown.status_code == known.status_code == duplicate.status_code == 202
+    assert unknown.json() == known.json() == duplicate.json()
+    assert "Known Person" not in known.text and _user_id("known@x.org") not in known.text
 
 
 def test_non_member_cannot_add_members_to_someone_elses_org(client):

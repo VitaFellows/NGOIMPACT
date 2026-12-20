@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
-import { api, clearToken, getToken, onAuthChanged } from "@/lib/api";
+import { api, getToken, onAuthChanged, signOut as endSession } from "@/lib/api";
 import type { Org } from "@/lib/types";
 
 export function SiteNav() {
@@ -12,6 +12,7 @@ export function SiteNav() {
   // undefined = not checked yet, so nothing auth-gated renders before we know (avoids a flash
   // of "My account" for a signed-out visitor, or of nothing for a signed-in one).
   const [orgs, setOrgs] = useState<Org[] | undefined | null>(undefined);
+  const [signingOut, setSigningOut] = useState(false);
 
   useEffect(() => {
     let cancelled = false;
@@ -45,8 +46,11 @@ export function SiteNav() {
   const isNgo = Array.isArray(orgs) && orgs.some((o) => o.org_type === "NGO");
   const showFeed = signedIn && !isNgo;
 
-  function signOut() {
-    clearToken();
+  async function signOut() {
+    setSigningOut(true);
+    // Revokes the server session before the local token is cleared (cleared even if that fails).
+    await endSession();
+    setSigningOut(false);
     router.push("/");
   }
 
@@ -73,6 +77,7 @@ export function SiteNav() {
       {signedIn ? (
         <button
           onClick={signOut}
+          disabled={signingOut}
           className="rounded-sm border-2 border-navy px-3 py-1.5 text-navy hover:bg-navy hover:text-paper"
         >
           Sign out

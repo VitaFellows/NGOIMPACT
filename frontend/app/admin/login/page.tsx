@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { FormEvent, useState } from "react";
-import { api, ApiError, clearToken, setToken } from "@/lib/api";
+import { api, ApiError, setToken, signOut } from "@/lib/api";
 import type { Me } from "@/lib/types";
 
 export default function AdminLoginPage() {
@@ -24,7 +24,8 @@ export default function AdminLoginPage() {
       setToken(res.access_token);
       const me = await api<Me>("/auth/me");
       if (!me.is_platform_admin) {
-        clearToken();
+        // End the session just created, on the server too, not only in this tab.
+        await signOut();
         setError("This email and password are valid, but the account is not platform staff.");
         return;
       }

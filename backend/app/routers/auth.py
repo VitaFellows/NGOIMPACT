@@ -10,10 +10,20 @@ from app.config import settings
 from app.db import get_db
 from app.deps import get_current_user
 from app.models import SessionRecord, User
+from app.ratelimit import enforce, rate_limit_by_ip, refuse_if_exhausted
 from app.schemas import LoginIn, RegisterIn, TokenOut, UserOut
-from app.security import hash_password, hash_token, new_session_token, verify_password
+from app.security import PasswordHashingBusy, hash_password, hash_token, new_session_token, verify_password
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+# Every login attempt from one IP, successful or not.
+LOGIN_IP_LIMIT, LOGIN_IP_WINDOW = 30, 60
+# Failed logins for one email, from any IP. Once used up, that email is refused (429) until the
+# window resets, even with the right password. Unknown emails are counted the same way, so the
+# lockout itself does not reveal whether an account exists.
+LOGIN_FAILURE_LIMIT, LOGIN_FAILURE_WINDOW = 10, 15 * 60
+# Registrations from one IP. Also the only brake on probing the 409 below for registered emails.
+REGISTER_IP_LIMIT, REGISTER_IP_WINDOW = 20, 60 * 60
 
 
 def _user_out(user: User) -> UserOut:
@@ -25,27 +35,42 @@ def _user_out(user: User) -> UserOut:
     )
 
 
-@router.post("/register", response_model=UserOut, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/register",
+    response_model=UserOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(rate_limit_by_ip("register", REGISTER_IP_LIMIT, REGISTER_IP_WINDOW))],
+)
 def register(payload: RegisterIn, db: Session = Depends(get_db)) -> UserOut:
     email = payload.email.lower()
-    user = User(email=email, password_hash=hash_password(payload.password), full_name=payload.full_name)
+    user = User(email=email, password_hash=_hash(payload.password), full_name=payload.full_name)
     db.add(user)
     try:
         db.flush()
     except IntegrityError:
         db.rollback()
-        # Same response shape either way is not required here; the email is
-        # disclosed only to the person registering it, so a clear 409 is acceptable.
+        # Known gap: this tells any caller that the email has an account. Hiding it needs email
+        # verification (a uniform "check your inbox" reply), which is not built yet. Until then
+        # the per-IP limit on this route is the only mitigation.
         raise HTTPException(status.HTTP_409_CONFLICT, "An account with this email already exists")
     record_audit(db, action="user.registered", resource_type="user", resource_id=user.id, actor_user_id=user.id)
     db.commit()
     return _user_out(user)
 
 
-@router.post("/login", response_model=TokenOut)
+@router.post(
+    "/login",
+    response_model=TokenOut,
+    dependencies=[Depends(rate_limit_by_ip("login", LOGIN_IP_LIMIT, LOGIN_IP_WINDOW))],
+)
 def login(payload: LoginIn, db: Session = Depends(get_db)) -> TokenOut:
-    user = db.scalar(select(User).where(User.email == payload.email.lower()))
-    if user is None or not verify_password(user.password_hash, payload.password):
+    email = payload.email.lower()
+    # Checked before any password work, so a locked email costs no Argon2 time.
+    refuse_if_exhausted("login_failures", email, LOGIN_FAILURE_LIMIT, LOGIN_FAILURE_WINDOW)
+    user = db.scalar(select(User).where(User.email == email))
+    if user is None or not _verify(user.password_hash, payload.password):
+        # Only failures count towards the per-email limit; a successful login uses none of it.
+        enforce("login_failures", email, LOGIN_FAILURE_LIMIT, LOGIN_FAILURE_WINDOW)
         # Same message for unknown email and wrong password, to avoid account enumeration.
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Email or password is incorrect")
     token = new_session_token()
@@ -83,3 +108,25 @@ def me(user: User = Depends(get_current_user)) -> UserOut:
 
 def _bearer(authorization: str | None) -> str:
     return (authorization or "").removeprefix("Bearer ").strip()
+
+
+def _busy() -> HTTPException:
+    return HTTPException(
+        status.HTTP_503_SERVICE_UNAVAILABLE,
+        "The server is busy. Please try again in a moment.",
+        headers={"Retry-After": "5"},
+    )
+
+
+def _hash(password: str) -> str:
+    try:
+        return hash_password(password)
+    except PasswordHashingBusy:
+        raise _busy() from None
+
+
+def _verify(password_hash: str, password: str) -> bool:
+    try:
+        return verify_password(password_hash, password)
+    except PasswordHashingBusy:
+        raise _busy() from None

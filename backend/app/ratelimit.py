@@ -48,6 +48,19 @@ class RateLimiter:
                 self._prune(now)
             return True, retry_after
 
+    def exhausted(self, bucket: str, key: str, limit: int, window_seconds: float) -> tuple[bool, float]:
+        """Whether `limit` is already used up for (bucket, key), without counting an attempt.
+
+        For limits that count only some outcomes, such as failed logins: check this first, and
+        call hit() only when the outcome should count. Returns (exhausted, seconds until reset).
+        """
+        now = time.monotonic()
+        with self._lock:
+            start, count, _ = self._windows.get((bucket, key), (now, 0, window_seconds))
+        if now - start >= window_seconds:
+            return False, 0.0
+        return count >= limit, window_seconds - (now - start)
+
     def _prune(self, now: float) -> None:
         expired = [k for k, (start, _, window) in self._windows.items() if now - start >= window]
         for k in expired:
@@ -84,6 +97,21 @@ def enforce(bucket: str, key: str, limit: int, window_seconds: float) -> None:
     """Count one attempt for (bucket, key); raise 429 once `limit` is used up in the window."""
     allowed, retry_after = limiter.hit(bucket, key, limit, window_seconds)
     if not allowed:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            "Too many requests. Please wait and try again.",
+            headers={"Retry-After": str(int(retry_after) + 1)},
+        )
+
+
+def refuse_if_exhausted(bucket: str, key: str, limit: int, window_seconds: float) -> None:
+    """Raise 429 if (bucket, key) has used up `limit` in its window, without counting an attempt.
+
+    Pair with enforce() on the outcomes that should count, e.g. check before a login and
+    enforce() only when the password is wrong.
+    """
+    exhausted, retry_after = limiter.exhausted(bucket, key, limit, window_seconds)
+    if exhausted:
         raise HTTPException(
             status.HTTP_429_TOO_MANY_REQUESTS,
             "Too many requests. Please wait and try again.",
