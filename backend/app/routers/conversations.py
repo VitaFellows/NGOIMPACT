@@ -9,8 +9,8 @@ Access is decided by app.domain.conversations, never inline here.
 
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import select, tuple_, update
 from sqlalchemy.orm import Session
 
 from app.audit import record_audit
@@ -21,12 +21,12 @@ from app.models import (
     Conversation,
     ConversationKind,
     ConversationMessage,
-    Membership,
     Organization,
     OrgType,
     Role,
     User,
 )
+from app.ratelimit import enforce
 from app.schemas import (
     ConversationMessageIn,
     ConversationMessageOut,
@@ -39,19 +39,55 @@ router = APIRouter(prefix="/conversations", tags=["conversations"])
 MEMBER_ROLES = frozenset({Role.OWNER, Role.ADMIN, Role.MEMBER})
 _REAL_ORG_TYPES = (OrgType.NGO, OrgType.CSR)
 
+# Per-user caps on writing. Registration is open, so without these one account could bury
+# staff and NGO inboxes. Staff answer many threads and get a higher ceiling, not none.
+NEW_THREADS_PER_HOUR = 10
+MESSAGES_PER_HOUR = 60
+STAFF_NEW_THREADS_PER_HOUR = 100
+STAFF_MESSAGES_PER_HOUR = 600
 
-def _own_real_org(db: Session, user: User) -> Organization | None:
-    """The NGO or CSR organisation this user belongs to, if any.
+# Bounds on what one read returns. Clients page further with offset / before.
+CONVERSATIONS_DEFAULT_LIMIT = 50
+CONVERSATIONS_MAX_LIMIT = 200
+MESSAGES_DEFAULT_LIMIT = 200
+MESSAGES_MAX_LIMIT = 500
 
-    An individual donor also gets an Organization row (org_type INDIVIDUAL) purely
-    for internal bookkeeping; it is not a participant identity and must never be
-    treated as one here, or every donor would be misclassified as an organisation.
+
+def enforce_new_thread_limit(user: User) -> None:
+    limit = STAFF_NEW_THREADS_PER_HOUR if user.is_platform_admin else NEW_THREADS_PER_HOUR
+    enforce("conversation_open", user.id, limit, 3600)
+
+
+def enforce_message_limit(user: User) -> None:
+    """One budget for every message a user sends. Other message channels (proposal
+    threads) should call this too, so the cap is per person, not per channel."""
+    limit = STAFF_MESSAGES_PER_HOUR if user.is_platform_admin else MESSAGES_PER_HOUR
+    enforce("message_post", user.id, limit, 3600)
+
+
+def _acting_org(db: Session, user: User, org_id: str | None) -> Organization | None:
+    """The NGO or CSR organisation the caller says they are writing for, or None when they
+    write as themselves.
+
+    Never inferred from the membership list: anyone who manages an organisation can add
+    any registered user to it without asking them, so "the first NGO this user belongs
+    to" may be an organisation the user never chose. Filing a donor's private message
+    under it would hand that message to the organisation's owner. The caller names the
+    organisation explicitly, and must belong to it.
+
+    An individual donor's own bookkeeping organisation (org_type INDIVIDUAL) is not a
+    participant identity, so it cannot be named here either.
     """
-    return db.scalar(
-        select(Organization)
-        .join(Membership, Membership.org_id == Organization.id)
-        .where(Membership.user_id == user.id, Organization.org_type.in_(_REAL_ORG_TYPES))
-    )
+    if org_id is None:
+        return None
+    require_membership(db, user, org_id, allowed_roles=MEMBER_ROLES)
+    org = db.get(Organization, org_id)
+    if org is None or org.org_type not in _REAL_ORG_TYPES:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "You can only write on behalf of an NGO or CSR organisation",
+        )
+    return org
 
 
 def _out(conversation: Conversation, my_side: str) -> ConversationOut:
@@ -97,6 +133,7 @@ def _load_participating(db: Session, conversation_id: str, user: User) -> tuple[
 
 
 def _post_message(db: Session, conversation: Conversation, user: User, my_side: str, content: str) -> None:
+    enforce_message_limit(user)
     db.add(
         ConversationMessage(
             conversation_id=conversation.id,
@@ -129,9 +166,14 @@ def open_conversation(
     message is required and written in the same transaction. Reaching the same
     organisation again while a thread is still OPEN posts into it rather than
     spawning a duplicate.
+
+    Who the caller writes as is explicit: `as_org_id` names the NGO or CSR they write
+    for; without it they write as themselves (a donor). See _acting_org.
     """
     if payload.org_id is not None and payload.target_org_id is not None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Set either org_id or target_org_id, not both")
+    if payload.org_id is not None and payload.as_org_id is not None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Staff reach an organisation with org_id alone")
 
     if payload.org_id is not None:
         # Staff opening a thread with an organisation.
@@ -164,9 +206,8 @@ def open_conversation(
             # target; treated the same as a target that does not exist.
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Organization not found")
 
-        own_org = _own_real_org(db, user)
+        own_org = _acting_org(db, user, payload.as_org_id)
         if own_org is not None:
-            require_membership(db, user, own_org.id, allowed_roles=MEMBER_ROLES)
             if own_org.id == target_org.id:
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Cannot open a conversation with your own organization")
             if own_org.org_type == target_org.org_type:
@@ -222,10 +263,9 @@ def open_conversation(
                 opened_by_user_id=user.id,
             )
     else:
-        # The caller is reaching staff: an organisation member, or a donor.
-        own_org = _own_real_org(db, user)
+        # The caller is reaching staff: on behalf of their organisation, or as a donor.
+        own_org = _acting_org(db, user, payload.as_org_id)
         if own_org is not None:
-            require_membership(db, user, own_org.id, allowed_roles=MEMBER_ROLES)
             conversation = Conversation(
                 kind=ConversationKind.ADMIN_ORG,
                 subject=payload.subject.strip(),
@@ -242,6 +282,8 @@ def open_conversation(
             )
             my_side = DONOR
 
+    enforce_new_thread_limit(user)
+    enforce_message_limit(user)
     db.add(conversation)
     db.flush()
 
@@ -270,10 +312,12 @@ def open_conversation(
 
 @router.get("", response_model=list[ConversationOut])
 def list_conversations(
+    limit: int = Query(default=CONVERSATIONS_DEFAULT_LIMIT, ge=1, le=CONVERSATIONS_MAX_LIMIT),
+    offset: int = Query(default=0, ge=0),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[ConversationOut]:
-    """Conversations this user takes part in, newest first.
+    """Conversations this user takes part in, newest first, one page at a time.
 
     Scoped in SQL rather than loaded and filtered: the table holds every user's
     conversations, and reading all of them to return a handful gets worse as the
@@ -281,24 +325,48 @@ def list_conversations(
     """
     scope = scope_for(db, user)
     rows = db.scalars(
-        select(Conversation).where(scope.filter()).order_by(Conversation.created_at.desc())
+        select(Conversation)
+        .where(scope.filter())
+        .order_by(Conversation.created_at.desc(), Conversation.id.desc())
+        .limit(limit)
+        .offset(offset)
     ).all()
     return [_out(c, side) for c in rows if (side := scope.side_of(c)) is not None]
+
+
+@router.get("/{conversation_id}", response_model=ConversationOut)
+def get_conversation(
+    conversation_id: str,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ConversationOut:
+    conversation, my_side = _load_participating(db, conversation_id, user)
+    return _out(conversation, my_side)
 
 
 @router.get("/{conversation_id}/messages", response_model=list[ConversationMessageOut])
 def list_messages(
     conversation_id: str,
+    limit: int = Query(default=MESSAGES_DEFAULT_LIMIT, ge=1, le=MESSAGES_MAX_LIMIT),
+    before: str | None = Query(default=None, max_length=36, description="Return messages older than this message id"),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[ConversationMessageOut]:
+    """The latest `limit` messages, oldest first. Pass the first message's id as `before`
+    to page back through older ones."""
     _load_participating(db, conversation_id, user)
-    messages = db.scalars(
-        select(ConversationMessage)
-        .where(ConversationMessage.conversation_id == conversation_id)
-        .order_by(ConversationMessage.created_at)
+    query = select(ConversationMessage).where(ConversationMessage.conversation_id == conversation_id)
+    if before is not None:
+        anchor = db.get(ConversationMessage, before)
+        if anchor is None or anchor.conversation_id != conversation_id:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found")
+        query = query.where(
+            tuple_(ConversationMessage.created_at, ConversationMessage.id) < tuple_(anchor.created_at, anchor.id)
+        )
+    newest_first = db.scalars(
+        query.order_by(ConversationMessage.created_at.desc(), ConversationMessage.id.desc()).limit(limit)
     ).all()
-    return [_message_out(m) for m in messages]
+    return [_message_out(m) for m in reversed(newest_first)]
 
 
 @router.post(
@@ -315,6 +383,7 @@ def post_message(
     conversation, my_side = _load_participating(db, conversation_id, user)
     if conversation.status == "CLOSED":
         raise HTTPException(status.HTTP_409_CONFLICT, "This conversation is closed")
+    enforce_message_limit(user)
 
     message = ConversationMessage(
         conversation_id=conversation_id,
@@ -345,19 +414,19 @@ def mark_read(
 ) -> dict[str, int]:
     """Mark the other side's messages as read. Never touches your own."""
     _conversation, my_side = _load_participating(db, conversation_id, user)
-    now = datetime.now(UTC)
-    marked = 0
-    for message in db.scalars(
-        select(ConversationMessage).where(
+    # One UPDATE, not a load-and-loop: a long thread must not be pulled into memory to flip a flag.
+    result = db.execute(
+        update(ConversationMessage)
+        .where(
             ConversationMessage.conversation_id == conversation_id,
             ConversationMessage.sender_side != my_side,
             ConversationMessage.read_at.is_(None),
         )
-    ).all():
-        message.read_at = now
-        marked += 1
+        .values(read_at=datetime.now(UTC))
+        .execution_options(synchronize_session=False)
+    )
     db.commit()
-    return {"marked_read": marked}
+    return {"marked_read": result.rowcount}
 
 
 @router.post("/{conversation_id}/close", response_model=ConversationOut)

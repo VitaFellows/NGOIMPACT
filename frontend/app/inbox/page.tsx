@@ -25,17 +25,32 @@ function relativeTime(iso: string | null): string {
   return new Date(iso).toLocaleDateString();
 }
 
+// The inbox API returns one page at a time, newest activity first.
+const PAGE_SIZE = 50;
+
+function inboxPath(filterUnread: boolean, limit: number, offset: number): string {
+  const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+  if (filterUnread) params.set('unread_only', 'true');
+  return `/inbox?${params.toString()}`;
+}
+
 export default function InboxPage() {
   const router = useRouter();
   const [threads, setThreads] = useState<InboxThread[]>([]);
   const [loading, setLoading] = useState(true);
   const [unreadOnly, setUnreadOnly] = useState(false);
+  const [hasMore, setHasMore] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState('');
 
-  const load = useCallback(async (filterUnread: boolean) => {
+  // Reloads everything shown so far (at least one page), so marking a thread read keeps
+  // the list the same length instead of collapsing back to the first page.
+  const load = useCallback(async (filterUnread: boolean, count: number = PAGE_SIZE) => {
     try {
-      const data = await api<InboxThread[]>(`/inbox${filterUnread ? '?unread_only=true' : ''}`);
-      setThreads(data || []);
+      const limit = Math.min(Math.max(count, PAGE_SIZE), 200);
+      const data = (await api<InboxThread[]>(inboxPath(filterUnread, limit, 0))) || [];
+      setThreads(data);
+      setHasMore(data.length === limit);
       setError('');
     } catch {
       setError('Could not load your conversations.');
@@ -43,6 +58,19 @@ export default function InboxPage() {
       setLoading(false);
     }
   }, []);
+
+  async function loadMore() {
+    setLoadingMore(true);
+    try {
+      const data = (await api<InboxThread[]>(inboxPath(unreadOnly, PAGE_SIZE, threads.length))) || [];
+      setThreads((current) => [...current, ...data.filter((t) => !current.some((c) => c.thread_id === t.thread_id))]);
+      setHasMore(data.length === PAGE_SIZE);
+    } catch {
+      setError('Could not load more conversations.');
+    } finally {
+      setLoadingMore(false);
+    }
+  }
 
   useEffect(() => {
     if (!getToken()) {
@@ -60,7 +88,7 @@ export default function InboxPage() {
       : `/conversations/${thread.thread_id}/read`;
     try {
       await api(path, { method: 'POST' });
-      await load(unreadOnly);
+      await load(unreadOnly, threads.length);
     } catch {
       setError('Could not mark that conversation as read.');
     }
@@ -182,6 +210,14 @@ export default function InboxPage() {
             );
           })}
         </ul>
+      )}
+
+      {hasMore && (
+        <div className="text-center">
+          <Button variant="secondary" size="md" onClick={loadMore} disabled={loadingMore}>
+            {loadingMore ? 'Loading…' : 'Show older conversations'}
+          </Button>
+        </div>
       )}
     </div>
   );

@@ -1231,12 +1231,18 @@ class ConversationOpenIn(BaseModel):
     instead when the counterparty is a specific organisation rather than staff: an
     NGO or CSR member reaching another organisation directly, or a donor reaching a
     specific NGO. Exactly one of org_id / target_org_id may be set.
+
+    as_org_id names the NGO or CSR organisation the caller is writing on behalf of (they
+    must belong to it). Omitted, the caller writes as themselves: a donor thread with
+    staff, or a donor-to-NGO thread. It is never inferred from memberships, because a
+    user can be added to an organisation without being asked.
     """
 
     subject: str = Field(min_length=3, max_length=300)
     message: str = Field(min_length=1, max_length=5000)
     org_id: str | None = Field(default=None, max_length=36)
     target_org_id: str | None = Field(default=None, max_length=36)
+    as_org_id: str | None = Field(default=None, max_length=36)
 
 
 class ConversationMessageIn(BaseModel):

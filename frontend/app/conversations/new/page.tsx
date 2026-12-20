@@ -9,7 +9,7 @@ import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Button } from '@/components/ui/button';
-import type { Conversation } from '@/lib/types';
+import type { Conversation, Org } from '@/lib/types';
 
 // useSearchParams forces client rendering, so this route needs a Suspense boundary
 // or its static export fails at build time.
@@ -35,10 +35,23 @@ function NewConversationForm() {
   const [message, setMessage] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState('');
+  // Who the message is from: '' means the user personally; otherwise the id of an NGO or
+  // CSR organisation they belong to. Always chosen, never guessed from memberships: a user
+  // can be added to an organisation without being asked, and a personal message must not
+  // land in that organisation's inbox.
+  const [senderOrgs, setSenderOrgs] = useState<Org[]>([]);
+  const [asOrgId, setAsOrgId] = useState('');
 
   useEffect(() => {
-    if (!getToken()) router.replace('/login');
-  }, [router]);
+    if (!getToken()) {
+      router.replace('/login');
+      return;
+    }
+    if (orgId) return; // staff reaching an organisation write as staff
+    api<Org[]>('/orgs')
+      .then((orgs) => setSenderOrgs((orgs || []).filter((o) => o.org_type === 'NGO' || o.org_type === 'CSR')))
+      .catch(() => setSenderOrgs([]));
+  }, [router, orgId]);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -52,6 +65,7 @@ function NewConversationForm() {
           message: message.trim(),
           ...(orgId ? { org_id: orgId } : {}),
           ...(targetOrgId ? { target_org_id: targetOrgId } : {}),
+          ...(!orgId && asOrgId ? { as_org_id: asOrgId } : {}),
         }),
       });
       router.replace(`/conversations/${created.id}`);
@@ -87,6 +101,24 @@ function NewConversationForm() {
 
       <Card className="p-6">
         <form onSubmit={submit} className="space-y-4">
+          {!orgId && senderOrgs.length > 0 && (
+            <label className="block space-y-1">
+              <span className="text-sm font-medium text-navy">Send as</span>
+              <select
+                value={asOrgId}
+                onChange={(e) => setAsOrgId(e.target.value)}
+                className="w-full rounded-sm border border-line bg-[#FFFDF7] px-3 py-2 text-ink"
+              >
+                <option value="">Myself, personally</option>
+                {senderOrgs.map((o) => (
+                  <option key={o.id} value={o.id}>
+                    {o.name} ({o.org_type}), visible to its members
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
           <label className="block space-y-1">
             <span className="text-sm font-medium text-navy">What is this about?</span>
             <Input
