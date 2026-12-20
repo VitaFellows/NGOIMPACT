@@ -70,7 +70,7 @@ def _verify_razorpay_signature(order_id: str, payment_id: str, signature: str) -
         hashlib.sha256
     ).hexdigest()
 
-    return signature == expected_signature
+    return hmac.compare_digest(expected_signature.encode("ascii"), signature.encode("utf-8"))
 
 
 def _count_completed_payment(db: Session, payment: Payment) -> Campaign | None:

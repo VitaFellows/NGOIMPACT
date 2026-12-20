@@ -225,3 +225,36 @@ def test_admin_payments_directory_is_admin_only(client):
 def test_admin_payments_directory_empty_is_not_an_error(client):
     admin = _admin(client)
     assert client.get("/admin/payments", headers=auth(admin)).json() == []
+
+
+def test_verify_checks_the_gateway_signature_when_a_secret_is_configured(client, monkeypatch):
+    import hashlib
+    import hmac
+
+    monkeypatch.setattr(payments, "RAZORPAY_KEY_SECRET", "test-key-secret")
+    donor = user_token(client, "donor@example.com")
+    _, campaign_id = _ngo_with_campaign(client)
+
+    def initiate() -> tuple[str, str]:
+        r = client.post(
+            "/payments/initiate",
+            json={"campaign_id": campaign_id, "donor_name": "Demo Donor", "donor_email": "donor@example.com",
+                  "amount_minor": 50_000},
+            headers=auth(donor),
+        )
+        assert r.status_code == 201, r.text
+        return r.json()["payment_id"], r.json()["order_id"]
+
+    payment_id, order_id = initiate()
+    r = client.post("/payments/verify", json={"payment_id": payment_id, "order_id": order_id,
+                                              "signature": "mock-signature"}, headers=auth(donor))
+    assert r.status_code == 422
+    with SessionLocal() as db:
+        assert db.get(payments.Payment, payment_id).status == "FAILED"
+
+    payment_id, order_id = initiate()
+    good = hmac.new(b"test-key-secret", f"{order_id}|{payment_id}".encode(), hashlib.sha256).hexdigest()
+    r = client.post("/payments/verify", json={"payment_id": payment_id, "order_id": order_id,
+                                              "signature": good}, headers=auth(donor))
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "COMPLETED"
