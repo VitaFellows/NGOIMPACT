@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
 from app.models import DocumentType, OrgType, ProfileStatus, ProjectStatus, ReviewStatus, Role, VerificationStatus
 
@@ -1127,9 +1127,15 @@ class TaxReceiptOut(BaseModel):
 
 
 class TaxReceiptGenerateIn(BaseModel):
-    """Request to generate tax receipt."""
+    """Ask for the 80G certificate of one of your completed payments.
+
+    There is deliberately no PAN field: the certificate always carries the donor's approved
+    PAN verification. Unknown fields are refused, so a client still sending donor_pan learns
+    that it is not used instead of believing it was printed.
+    """
+    model_config = ConfigDict(extra="forbid")
+
     payment_id: str
-    donor_pan: str | None = Field(default=None, max_length=20)
 
 
 class SocialShareIn(BaseModel):

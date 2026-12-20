@@ -6,13 +6,15 @@ from datetime import UTC, datetime
 from typing import Optional
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.audit import record_audit
 from app.db import get_db
-from app.models import Campaign, Payment, TaxReceipt, Organization
+from app.deps import get_current_user
+from app.domain.receipts import CertificateRefused, issue_tax_receipt
+from app.models import Campaign, Payment, TaxReceipt, User
 from app.schemas import SocialShareIn, SocialShareOut, TaxReceiptGenerateIn, TaxReceiptOut
 
 router = APIRouter(prefix="/social", tags=["social-sharing"])
@@ -106,90 +108,7 @@ def generate_social_share(
 router_receipts = APIRouter(prefix="/receipts", tags=["tax-receipts"])
 
 
-@router_receipts.post("/generate", response_model=TaxReceiptOut, status_code=status.HTTP_201_CREATED)
-def generate_tax_receipt(
-    payload: TaxReceiptGenerateIn,
-    db: Session = Depends(get_db),
-) -> TaxReceiptOut:
-    """Generate tax receipt (80G compliant) for a donation."""
-    # Get payment
-    payment = db.get(Payment, payload.payment_id)
-    if payment is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Payment not found")
-
-    if payment.status != "COMPLETED":
-        raise HTTPException(status.HTTP_409_CONFLICT, "Only completed payments can have tax receipts")
-
-    # Check if receipt already exists
-    existing = db.query(TaxReceipt).filter(TaxReceipt.payment_id == payload.payment_id).first()
-    if existing:
-        return TaxReceiptOut(
-            id=existing.id,
-            receipt_number=existing.receipt_number,
-            donor_name=existing.donor_name,
-            donor_email=existing.donor_email,
-            amount_minor=existing.amount_minor,
-            currency=existing.currency,
-            ngo_name=existing.ngo_name,
-            donor_pan=existing.donor_pan,
-            ngo_80g_number=existing.ngo_80g_number,
-            ngo_registration_number=existing.ngo_registration_number,
-            receipt_date=existing.receipt_date.isoformat(),
-            pdf_url=existing.pdf_url,
-            email_sent_at=existing.email_sent_at.isoformat() if existing.email_sent_at else None,
-            created_at=existing.created_at.isoformat(),
-        )
-
-    # Get campaign and NGO details
-    campaign = db.get(Campaign, payment.campaign_id)
-    if campaign is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
-
-    ngo = db.get(Organization, campaign.ngo_id)
-    if ngo is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Organization not found")
-
-    # Generate receipt number (e.g., TR-2024-00001)
-    year = datetime.now(UTC).year
-    count = db.query(TaxReceipt).filter(
-        TaxReceipt.created_at >= datetime(year, 1, 1, tzinfo=UTC)
-    ).count() + 1
-    receipt_number = f"TR-{year}-{count:05d}"
-
-    # Create tax receipt
-    receipt = TaxReceipt(
-        payment_id=payment.id,
-        receipt_number=receipt_number,
-        donor_name=payment.donor_name,
-        donor_email=payment.donor_email,
-        donor_pan=payload.donor_pan,
-        amount_minor=payment.amount_minor,
-        currency=payment.currency,
-        ngo_name=ngo.name,
-        ngo_80g_number=None,  # Would be populated from NGO profile
-        ngo_registration_number=None,  # Would be populated from NGO profile
-        receipt_date=datetime.now(UTC).date(),
-    )
-    db.add(receipt)
-    db.commit()
-
-    # In production, would generate PDF and upload to storage
-    # For now, just record that receipt was created
-    record_audit(
-        db,
-        action="tax_receipt.generated",
-        resource_type="tax_receipt",
-        resource_id=receipt.id,
-        org_id=campaign.ngo_id,
-        details={
-            "payment_id": payment.id,
-            "amount": payment.amount_minor,
-            "donor_email": payment.donor_email,
-            "receipt_number": receipt_number,
-        },
-    )
-    db.commit()
-
+def _receipt_out(receipt: TaxReceipt) -> TaxReceiptOut:
     return TaxReceiptOut(
         id=receipt.id,
         receipt_number=receipt.receipt_number,
@@ -206,6 +125,44 @@ def generate_tax_receipt(
         email_sent_at=receipt.email_sent_at.isoformat() if receipt.email_sent_at else None,
         created_at=receipt.created_at.isoformat(),
     )
+
+
+@router_receipts.post("/generate", response_model=TaxReceiptOut, status_code=status.HTTP_201_CREATED)
+def generate_tax_receipt(
+    payload: TaxReceiptGenerateIn,
+    response: Response,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> TaxReceiptOut:
+    """Issue the 80G certificate for a completed payment, e.g. after the donor verified their PAN.
+
+    Only the payment's donor, or a platform admin, may ask; anyone else gets the same 404 as
+    for an unknown payment. The request carries no PAN: the certificate prints the donor's
+    approved PAN verification. Issuance goes through app.domain.receipts.issue_tax_receipt,
+    the same gates and code as the certificate issued when a payment completes, so a refusal
+    there (NGO not eligible, PAN not verified) is a 422 here and nothing is written.
+    Returns 200 with the certificate already issued, if there is one.
+    """
+    payment = db.get(Payment, payload.payment_id)
+    is_donor = payment is not None and payment.donor_user_id is not None and payment.donor_user_id == user.id
+    if payment is None or not (is_donor or user.is_platform_admin):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Payment not found")
+
+    if payment.status != "COMPLETED":
+        raise HTTPException(status.HTTP_409_CONFLICT, "Only completed payments can have tax receipts")
+
+    existing = db.scalar(select(TaxReceipt).where(TaxReceipt.payment_id == payment.id))
+    if existing is not None:
+        response.status_code = status.HTTP_200_OK
+        return _receipt_out(existing)
+
+    try:
+        receipt = issue_tax_receipt(db, payment, actor_user_id=user.id)
+    except CertificateRefused as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc))
+    # The receipt and its audit row are committed together.
+    db.commit()
+    return _receipt_out(receipt)
 
 
 @router_receipts.post("/{receipt_id}/send-email")
@@ -248,22 +205,7 @@ def get_tax_receipt(
     if receipt is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Tax receipt not found")
 
-    return TaxReceiptOut(
-        id=receipt.id,
-        receipt_number=receipt.receipt_number,
-        donor_name=receipt.donor_name,
-        donor_email=receipt.donor_email,
-        amount_minor=receipt.amount_minor,
-        currency=receipt.currency,
-        ngo_name=receipt.ngo_name,
-        donor_pan=receipt.donor_pan,
-        ngo_80g_number=receipt.ngo_80g_number,
-        ngo_registration_number=receipt.ngo_registration_number,
-        receipt_date=receipt.receipt_date.isoformat(),
-        pdf_url=receipt.pdf_url,
-        email_sent_at=receipt.email_sent_at.isoformat() if receipt.email_sent_at else None,
-        created_at=receipt.created_at.isoformat(),
-    )
+    return _receipt_out(receipt)
 
 
 @router_receipts.get("/by-payment/{payment_id}", response_model=TaxReceiptOut)
@@ -276,19 +218,4 @@ def get_receipt_by_payment(
     if receipt is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Tax receipt not found")
 
-    return TaxReceiptOut(
-        id=receipt.id,
-        receipt_number=receipt.receipt_number,
-        donor_name=receipt.donor_name,
-        donor_email=receipt.donor_email,
-        amount_minor=receipt.amount_minor,
-        currency=receipt.currency,
-        ngo_name=receipt.ngo_name,
-        donor_pan=receipt.donor_pan,
-        ngo_80g_number=receipt.ngo_80g_number,
-        ngo_registration_number=receipt.ngo_registration_number,
-        receipt_date=receipt.receipt_date.isoformat(),
-        pdf_url=receipt.pdf_url,
-        email_sent_at=receipt.email_sent_at.isoformat() if receipt.email_sent_at else None,
-        created_at=receipt.created_at.isoformat(),
-    )
+    return _receipt_out(receipt)
