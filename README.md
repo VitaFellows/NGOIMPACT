@@ -6,8 +6,9 @@ NGO transparency and social-impact platform. See `docs/spec/imparency-reconciled
 
 1. Read `CLAUDE.md`: the non-negotiables (server-side authorization, integer money, same-transaction audit,
    Alembic-only schema changes) apply to every change.
-2. Read `docs/SECURITY-STATUS.md`: what the 2026-12 security review found, what is fixed, and the open work
-   in priority order. The patterns to follow when adding routes are at the top.
+2. Read `docs/SECURITY-STATUS.md`: what the 2026-12 security review found and how each finding was closed,
+   what to configure before going live, and the known limitations. The patterns to follow when adding
+   routes are at the top.
 3. Read `docs/decisions/ADR-0004-security-hardening.md` for why those patterns exist.
 4. Before a PR, run the backend tests, `alembic check`, and the frontend typecheck and build. CI runs the
    same checks on every push and pull request.
@@ -42,8 +43,8 @@ Since that list was written the platform also gained:
 `docs/COMPLETE_SYSTEM_OVERVIEW.md` describes them.
 
 ## Not yet built
-- Email verification, and invitations that the invited person accepts (see `docs/SECURITY-STATUS.md`, open
-  item 1).
+- Email verification, and invitations that the invited person accepts (findings F7, F11, F37 and F47 are
+  closed as accepted risks until these exist; see `docs/SECURITY-STATUS.md`).
 - An agreed change to a confirmed delivery plan (spec R16).
 - Password reset.
 - Cookie-based sessions.
@@ -74,7 +75,7 @@ Configuration is read from environment variables with the `VITA_` prefix. There 
 | `VITA_STORAGE_DIR` | yes | Private document storage. Must be outside the repository and any web-served folder |
 | `VITA_SESSION_TTL_HOURS` | no (168) | Session lifetime |
 | `VITA_MAX_UPLOAD_BYTES` | no (10485760) | Upload size limit |
-| `VITA_LLM_API_KEY` | no | Enables live model calls for the AI drafts. Unset means deterministic output only -- every feature works either way. The provider is split today (see `docs/SECURITY-STATUS.md`, open item 8) |
+| `VITA_LLM_API_KEY` | no | Enables live model calls for the AI drafts. Unset means deterministic output only -- every feature works either way. The provider is split today (see `docs/SECURITY-STATUS.md`, "Known limitations") |
 | `VITA_LLM_MODEL` | no (`nvidia/nemotron-3.5-lightning:free`) | Model id, when a key is set |
 | `VITA_LLM_PROVIDER` | no (`openrouter`) | Provider label for the proposal-drafting calls |
 | `VITA_ADMIN_BOOTSTRAP_TOKEN` | no | Unset by default. Enables `POST /admin/bootstrap` to grant the first platform admin on hosts with no DB shell access -- see Deployment |
@@ -204,7 +205,7 @@ the whole site at once. Set it to the number of proxies **you control** in front
 Entries to the left of the trusted ones are client-supplied and ignored, so too high a value lets a caller
 pick its own key. Too low a value merges callers into one bucket. If the backend is reachable both directly
 and through Vercel, the safe choice is to make it reachable only through Vercel. Counters are per process:
-run one instance, or move them to a shared store first (`docs/SECURITY-STATUS.md`, open item 4).
+run one instance (`docs/SECURITY-STATUS.md`, "Before going live").
 
 **Payments**
 
@@ -220,7 +221,7 @@ Set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` and `RAZORPAY_WEBHOOK_SECRET` in th
 
 ## Known gaps (summary)
 
-The full, prioritised list is in `docs/SECURITY-STATUS.md`, under "Open work". The main items:
+Details are in `docs/SECURITY-STATUS.md`, under "Before going live" and "Known limitations". The main items:
 
 - No email verification or invitations. Registration still reveals whether an email is registered (409),
   limited to 20 attempts per IP per hour.

@@ -3,12 +3,14 @@
 Last updated: 2026-12-20. Decisions behind these fixes: [ADR-0004](decisions/ADR-0004-security-hardening.md).
 
 A whole-repository security review on 2026-12-19 reported 54 findings: 3 high, 25 medium and 26 low.
-This page records what happened to each one, what else was fixed along the way, and what is still open.
+This page records what happened to each one and what else was fixed along the way.
 The raw report is not in the repository.
 
-**Summary:** 50 findings are fixed; one of them, F19, has a limit noted in the table. F7, F37 and F47 are
-partly fixed, and F11 is mitigated. All four wait on the same missing feature: email verification and
-invitations (open item 1 below).
+**Status: closed on 2026-12-20.** Every finding is either fixed or closed as an accepted risk:
+- **Fixed: 50.** One of them, F19, has a limit noted in the table.
+- **Accepted risk: 4 (F7, F11, F37, F47).** Their harmful effects are fixed. What remains can only be
+  removed by email verification and invitations. Those are new functionality, out of scope for this
+  security work.
 
 ## How to keep it this way
 
@@ -43,11 +45,11 @@ invitations (open item 1 below).
 | F4 | Receipts | Fixed | `POST /receipts/generate` needs a login and is limited to the donor or a platform admin. It goes through the same domain gate as automatic issuance. |
 | F5 | Website fetch | Fixed | `POST /ngo/generate-about` uses `safe_fetch`. |
 | F6 | Campaigns | Fixed | Public campaign routes show LIVE campaigns of public NGOs only. Any other `status_filter` is 422. |
-| F7 | Orgs | Partly fixed | Adding a member answers a uniform 202 and reveals nothing about the account. Adding without the person's consent is still possible (open item 1). |
+| F7 | Orgs | Accepted risk | Adding a member answers a uniform 202 and reveals nothing about the account. A forced membership can no longer act or file messages for the person (F22, F87), and they can leave (F37). Being added without consent remains; removing it needs invitations. |
 | F8 | Profiles | Fixed | `extract-website` needs a login plus OWNER or ADMIN membership. |
 | F9 | Donations | Fixed | One cap, `MAX_DONATION_MINOR` (₹10 lakh) in `app/domain/money.py`, applies to every donation and payment schema. Campaign totals are BIGINT. |
 | F10 | Auth | Fixed | Login is limited per IP (30 a minute) and per email (10 failures per 15 minutes). The per-email check runs before any Argon2 work. |
-| F11 | Auth | Mitigated | Registration is limited to 20 per IP per hour. The 409 for an existing email remains until email verification exists (open item 1). |
+| F11 | Auth | Accepted risk | Registration is limited to 20 per IP per hour. The 409 for an existing email remains; a uniform reply needs email verification. |
 | F12 | Receipts | Fixed | The request carries no PAN. The certificate prints the donor's reviewer-approved PAN, or the request is refused. |
 | F13 | Payments | Fixed | Same cap as F9. |
 | F14 | Auth | Fixed | Argon2 runs in at most 4 process-wide slots. When none frees up within 10 s, the answer is 503. |
@@ -73,17 +75,17 @@ invitations (open item 1 below).
 | F34 | Dependencies | Fixed | pypdf is now 6.x (`>=6.21.4,<7`). |
 | F35 | Audit | Fixed | Hash-chain appends are serialized with a transaction-scoped advisory lock. |
 | F36 | Uploads | Fixed | Same as F21. |
-| F37 | Orgs | Partly fixed | Members can leave (`DELETE /orgs/{id}/members/me`); the last owner cannot. Consent to being added is still missing (open item 1). |
+| F37 | Orgs | Accepted risk | Members can leave (`DELETE /orgs/{id}/members/me`); the last owner cannot. Consent to being added remains missing, as for F7. |
 | F38 | Orgs | Fixed | Same as F24. |
 | F39 | Orgs | Fixed | Same as F24. |
-| F40 | Delivery | Fixed | Milestones only move forward. The agreed plan cannot be replaced once the commitment is confirmed. There is no change-agreement step yet (open item 2). |
+| F40 | Delivery | Fixed | Milestones only move forward. The agreed plan cannot be replaced once the commitment is confirmed. Changing an agreed plan is refused (409). |
 | F41 | Campaigns | Fixed | Public campaign responses use `PublicCampaignOut`, which has no reviewer notes. |
 | F42 | AI | Fixed | Fit explanations: facts go to the model as escaped JSON data; NGO names are not sent; replies are validated, with the deterministic text kept on any failure. |
 | F43 | Donations | Fixed | Every "cannot receive donations" case gives the same 404. |
 | F44 | Orgs | Fixed | Organization creation is limited to 5 per user per day. |
 | F45 | Inbox, proposals | Fixed | Inbox reads are bounded. Proposal messages are paged (`limit`, `before`) and share the per-person message budget. |
 | F46 | Campaign review | Fixed | Same as F29. |
-| F47 | Orgs | Partly fixed | Member adds reveal nothing. Accounts still do not prove email ownership (open item 1). |
+| F47 | Orgs | Accepted risk | Member adds reveal nothing. Accounts do not prove email ownership, so an owner granting a role by email cannot tell whose account it is. Owners should confirm with the person before granting ADMIN or OWNER. |
 | F48 | Geocoding | Fixed | Same as F16. |
 | F82 | Campaigns | Fixed | Unpaid pledges no longer change public totals; only a completed payment does. |
 | F83 | CSR | Fixed | Publishing, shortlisting and approving a proposal need a platform-verified CSR org (409 with blockers otherwise). |
@@ -114,42 +116,34 @@ The fixes above turned up these as well. Each is fixed and tested.
   resume are audited.
 - **Models now match the released migrations,** so `alembic check` passes and runs in CI.
 
-## Open work, in priority order
+## Before going live (configuration, not code)
 
-1. **Email verification and invitations.** This completes F7, F11, F37 and F47.
-   - Accounts should prove they own their email before they can be added to an organization.
-   - Being added should be an invitation the person accepts.
-   - Registration can then answer "check your inbox" whatever the email, which removes the 409.
-2. **Agreeing a change to a delivery plan (spec R16).** A confirmed plan is locked (F40). There is no flow
-   yet for the NGO to propose a change and the CSR to accept it, and no separate step where the CSR accepts
-   the first plan.
-3. **Deploy configuration.** These settings are required before real users:
-   - Set `VITA_TRUSTED_PROXY_HOPS` for the hosting setup (see README, Deployment). Without it, every client
-     behind the proxy shares one rate-limit bucket.
-   - Set `RAZORPAY_KEY_SECRET` and `RAZORPAY_WEBHOOK_SECRET`. Without the key secret, `/payments/verify`
-     runs in sandbox mode (spec D2) and must not handle real money.
-   - Finish the live Razorpay adapter before real payments. `/payments/verify` looks the payment up by our
-     own id and checks a signature over `order_id|<our payment id>`. Razorpay signs
-     `order_id|<razorpay_payment_id>`. The adapter should take Razorpay's payment id, look the payment up
-     by order id, and verify Razorpay's signature.
-4. **Rate limits are per process.** Counters live in memory. With more than one process or instance, move
-   them to a shared store (for example Redis) behind `limiter.hit()`; the call sites do not change.
-5. **Session token in `sessionStorage`.** Move to HttpOnly cookies before any shared environment (ADR-0002).
-6. **Document storage.** It is local disk today. Production needs private object storage with encryption at
-   rest, malware scanning and a retention rule (ADR-0003, spec D9).
-7. **Other money columns are 32-bit.** They fail above about ₹2.1 crore. Widen them to BIGINT in a migration
-   when needed:
-   - `commitments.amount_minor`
-   - `finance_ledger.amount_minor`
-   - `receivables.amount_minor`
-   - `proposals.budget_requested`
-   - `csr_profiles.csr_budget_minor`
-8. **LLM provider is split.** Proposal drafting calls OpenRouter. Verification assist, fit explanations,
-   document assist and the admin intelligence services call Anthropic. All of them use one key
-   (`VITA_LLM_API_KEY`) and one model setting, whose default is an OpenRouter id. With any single key, one
-   group always falls back to its deterministic output. Pick one provider. Every feature works without a
-   model either way.
-9. **Audit table privileges.** Triggers make rows append-only, but the table owner can still drop the table.
-   Production needs a separate migration role (ADR-0003).
-10. **Upload quota across accounts.** Per-account limits exist. Across accounts, the only cap is the
-    disk-free floor.
+- **Set `VITA_TRUSTED_PROXY_HOPS`** for the hosting setup (README, "Rate limiting behind proxies"). Without
+  it, every client behind the proxy shares one rate-limit bucket.
+- **Run one backend instance.** Rate-limit counters live in process memory.
+- **Payments stay in sandbox mode** until the live Razorpay integration exists. With no
+  `RAZORPAY_KEY_SECRET`, `/payments/verify` accepts any signature (spec D2), so do not take real money.
+  - The signature check also differs from Razorpay's: it signs `order_id|<our payment id>`, where Razorpay
+    signs `order_id|<razorpay_payment_id>`.
+  - `RAZORPAY_WEBHOOK_SECRET` must be set for the webhook to work at all; without it the webhook answers
+    503.
+
+## Known limitations (outside this work)
+
+These were not findings of the review. They are recorded so nobody mistakes them for done.
+
+- **Session token in `sessionStorage`** rather than an HttpOnly cookie (ADR-0002).
+- **Document storage is local disk.** There is no encryption at rest beyond filesystem permissions, no
+  malware scanning, and no retention rule (ADR-0003, spec D9).
+- **Audit table owner can still drop the table.** Production needs a separate migration role (ADR-0003).
+- **Upload storage has no cap across accounts.** Per-account limits exist; across accounts, the only cap is
+  the disk-free floor.
+- **Some money columns are 32-bit and fail above about ₹2.1 crore:**
+  - `commitments.amount_minor`
+  - `finance_ledger.amount_minor`
+  - `receivables.amount_minor`
+  - `proposals.budget_requested`
+  - `csr_profiles.csr_budget_minor`
+- **The LLM provider is split.** Proposal drafting calls OpenRouter; the other AI features call Anthropic.
+  Both use one key and one model setting, so with any single key one group falls back to its deterministic
+  output. Every feature works without a model.

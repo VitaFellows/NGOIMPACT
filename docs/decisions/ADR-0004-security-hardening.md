@@ -88,7 +88,8 @@ These decisions fix the causes, so new features inherit the fix.
   The frontend was updated where it calls these routes.
 - `VITA_TRUSTED_PROXY_HOPS` must be set correctly in every deployment behind a proxy. Otherwise all clients
   share one rate-limit bucket (too strict), or a client can choose its own key (too loose).
-- Email verification and invitations are now the main missing security feature; four findings wait on it.
+- Four findings (F7, F11, F37, F47) are closed as accepted risks. Their harmful effects are fixed; what
+  remains needs email verification and invitations, which are new functionality and out of scope.
 - The branches that made these changes exceeded the ~400-line PR guideline, because they followed the
   review's clusters. Auth, tenancy, consent and finance changes still need peer review per CLAUDE.md. Review
   them commit by commit; each commit message names its findings.
