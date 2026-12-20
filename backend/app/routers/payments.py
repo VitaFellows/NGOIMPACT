@@ -215,12 +215,50 @@ def verify_payment(
     )
 
 
+# subscription event -> (new status, timestamp column set, audit action)
+_SUBSCRIPTION_EVENTS = {
+    "subscription.activated": ("ACTIVE", "activated_at", "recurring_donation.activated_by_gateway"),
+    "subscription.paused": ("PAUSED", "paused_at", "recurring_donation.paused_by_gateway"),
+    "subscription.cancelled": ("CANCELLED", "cancelled_at", "recurring_donation.cancelled_by_gateway"),
+}
+
+
+def _record_webhook_audit(
+    db: Session,
+    *,
+    action: str,
+    resource_type: str,
+    resource_id: str,
+    org_id: str | None,
+    event: str,
+    details: dict,
+) -> None:
+    """Stage the audit row for a webhook-driven change; the caller commits it with the change.
+
+    There is no user behind a webhook, so actor_user_id is None and the source is recorded
+    in details, which the audit hash chain covers.
+    """
+    record_audit(
+        db,
+        action=action,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        actor_user_id=None,
+        org_id=org_id,
+        details={"source": "razorpay_webhook", "event": event, **details},
+    )
+
+
 @router.post("/webhook", dependencies=[Depends(_require_razorpay_webhook_signature)])
 def payment_webhook(
     payload: PaymentWebhookIn,
     db: Session = Depends(get_db),
 ) -> dict:
-    """Handle Razorpay webhook events. Only signed deliveries reach this body."""
+    """Handle Razorpay webhook events. Only signed deliveries reach this body.
+
+    Every state change is audited in the same transaction as the change itself.
+    Events that change nothing (unknown order, already-completed payment) write no audit row.
+    """
     event = payload.event
 
     if event == "payment.authorized":
@@ -234,6 +272,7 @@ def payment_webhook(
         ).first()
 
         if payment and payment.status != "COMPLETED":
+            previous_status = payment.status
             payment.status = "COMPLETED"
             payment.gateway_payment_id = payment_id
             payment.completed_at = datetime.now(UTC)
@@ -243,6 +282,19 @@ def payment_webhook(
                 campaign.donation_count += 1
                 campaign.amount_raised += payment.amount_minor
 
+            _record_webhook_audit(
+                db,
+                action="payment.authorized_by_gateway",
+                resource_type="payment",
+                resource_id=payment.id,
+                org_id=campaign.ngo_id if campaign else None,
+                event=event,
+                details={
+                    "amount": payment.amount_minor,
+                    "gateway_payment_id": payment_id,
+                    "previous_status": previous_status,
+                },
+            )
             db.commit()
             send_payment_confirmation_and_certificate(db, payment)
 
@@ -258,44 +310,51 @@ def payment_webhook(
         # A completed payment stays completed: a late or replayed failure must not undo it,
         # since a later payment.authorized would then credit the campaign a second time.
         if payment and payment.status != "COMPLETED":
+            previous_status = payment.status
             payment.status = "FAILED"
             payment.error_message = error.get("description", "Payment failed")
+
+            campaign = db.get(Campaign, payment.campaign_id)
+            _record_webhook_audit(
+                db,
+                action="payment.failed_by_gateway",
+                resource_type="payment",
+                resource_id=payment.id,
+                org_id=campaign.ngo_id if campaign else None,
+                event=event,
+                details={
+                    "amount": payment.amount_minor,
+                    "previous_status": previous_status,
+                    "error": payment.error_message,
+                },
+            )
             db.commit()
 
-    elif event == "subscription.activated":
-        # Recurring donation activated
+    elif event in _SUBSCRIPTION_EVENTS:
+        new_status, timestamp_column, action = _SUBSCRIPTION_EVENTS[event]
         subscription_id = payload.payload.get("subscription", {}).get("id")
         recurring = db.query(RecurringDonation).filter(
             RecurringDonation.gateway_subscription_id == subscription_id
         ).first()
 
         if recurring:
-            recurring.status = "ACTIVE"
-            recurring.activated_at = datetime.now(UTC)
-            db.commit()
+            previous_status = recurring.status
+            recurring.status = new_status
+            setattr(recurring, timestamp_column, datetime.now(UTC))
 
-    elif event == "subscription.paused":
-        # Recurring donation paused
-        subscription_id = payload.payload.get("subscription", {}).get("id")
-        recurring = db.query(RecurringDonation).filter(
-            RecurringDonation.gateway_subscription_id == subscription_id
-        ).first()
-
-        if recurring:
-            recurring.status = "PAUSED"
-            recurring.paused_at = datetime.now(UTC)
-            db.commit()
-
-    elif event == "subscription.cancelled":
-        # Recurring donation cancelled
-        subscription_id = payload.payload.get("subscription", {}).get("id")
-        recurring = db.query(RecurringDonation).filter(
-            RecurringDonation.gateway_subscription_id == subscription_id
-        ).first()
-
-        if recurring:
-            recurring.status = "CANCELLED"
-            recurring.cancelled_at = datetime.now(UTC)
+            campaign = db.get(Campaign, recurring.campaign_id)
+            _record_webhook_audit(
+                db,
+                action=action,
+                resource_type="recurring_donation",
+                resource_id=recurring.id,
+                org_id=campaign.ngo_id if campaign else None,
+                event=event,
+                details={
+                    "gateway_subscription_id": subscription_id,
+                    "previous_status": previous_status,
+                },
+            )
             db.commit()
 
     return {"status": "received"}
