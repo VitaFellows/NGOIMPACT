@@ -684,3 +684,70 @@ class TestProposalIsFundedOnce:
             r = client.post(f"/csr/proposals/{proposal_id}/approve", headers={"Authorization": f"Bearer {csr_token}"})
             assert r.status_code == 200, r.text
         assert _commitment_count(db, proposal_id) == 1
+
+
+class TestProposalThreadAccess:
+    """Proposal messages and timeline follow the same visibility as the CSR proposal list."""
+
+    def test_csr_cannot_read_a_thread_before_the_pre_screen_clears_it(self, client, ngo_user, approved_ngo, db: Session):
+        proposal_id, csr_org = _submit_proposal(client, db, ngo_user, approved_ngo)
+        _add_csr_member(db, csr_org, "csr-early@test.com")
+        csr = {"Authorization": f"Bearer {_login(client, 'csr-early@test.com', 'password123')}"}
+        for path in (f"/proposals/{proposal_id}/messages", f"/proposals/{proposal_id}/timeline"):
+            assert client.get(path, headers=csr).status_code == 404, path
+        assert client.post(f"/proposals/{proposal_id}/messages", json={"content": "Hi"}, headers=csr).status_code == 404
+
+        _clear_for_csr(client, _admin_token(client, db), proposal_id)
+        for path in (f"/proposals/{proposal_id}/messages", f"/proposals/{proposal_id}/timeline"):
+            assert client.get(path, headers=csr).status_code == 200, path
+        assert client.post(f"/proposals/{proposal_id}/messages", json={"content": "Hi"}, headers=csr).status_code == 201
+
+    def test_the_ngo_side_is_decided_by_this_proposals_ngo(self, client, ngo_user, approved_ngo, db: Session):
+        # A user who also belongs to another NGO (possibly one someone else added them to)
+        # still writes as this proposal's NGO.
+        other = Organization(name="Another NGO", org_type=OrgType.NGO, verification_status=VerificationStatus.APPROVED)
+        db.add(other)
+        db.flush()
+        db.add(Membership(org_id=other.id, user_id=ngo_user.id, role=Role.MEMBER))
+        db.commit()
+        proposal_id, _csr_org = _submit_proposal(client, db, ngo_user, approved_ngo)
+        ngo = {"Authorization": f"Bearer {_login(client, 'ngo@test.com', 'password123')}"}
+        r = client.post(f"/proposals/{proposal_id}/messages", json={"content": "Budget detail"}, headers=ngo)
+        assert r.status_code == 201, r.text
+        assert r.json()["sender_type"] == "NGO"
+
+    def test_messages_page_back_from_the_newest(self, client, ngo_user, approved_ngo, db: Session):
+        proposal_id, _csr_org = _submit_proposal(client, db, ngo_user, approved_ngo)
+        ngo = {"Authorization": f"Bearer {_login(client, 'ngo@test.com', 'password123')}"}
+        for text in ("one", "two", "three"):
+            assert client.post(f"/proposals/{proposal_id}/messages", json={"content": text}, headers=ngo).status_code == 201
+
+        latest = client.get(f"/proposals/{proposal_id}/messages?limit=2", headers=ngo).json()
+        assert [m["content"] for m in latest] == ["two", "three"]
+        older = client.get(f"/proposals/{proposal_id}/messages?limit=2&before={latest[0]['id']}", headers=ngo).json()
+        assert [m["content"] for m in older] == ["one"]
+
+    def test_proposal_messages_share_the_per_person_budget(self, client, ngo_user, approved_ngo, db: Session, monkeypatch):
+        from app.routers import conversations
+
+        monkeypatch.setattr(conversations, "MESSAGES_PER_HOUR", 2)
+        proposal_id, _csr_org = _submit_proposal(client, db, ngo_user, approved_ngo)
+        ngo = {"Authorization": f"Bearer {_login(client, 'ngo@test.com', 'password123')}"}
+        for _ in range(2):
+            assert client.post(f"/proposals/{proposal_id}/messages", json={"content": "x"}, headers=ngo).status_code == 201
+        r = client.post(f"/proposals/{proposal_id}/messages", json={"content": "x"}, headers=ngo)
+        assert r.status_code == 429
+        assert "Retry-After" in r.headers
+
+    def test_an_unverified_csr_cannot_approve(self, client, ngo_user, approved_ngo, db: Session):
+        proposal_id, csr_org = _submit_proposal(client, db, ngo_user, approved_ngo)
+        _clear_for_csr(client, _admin_token(client, db), proposal_id)
+        csr_org = db.merge(csr_org)
+        csr_org.verification_status = VerificationStatus.PENDING
+        db.commit()
+        _add_csr_member(db, csr_org, "csr-unverified@test.com")
+        csr = {"Authorization": f"Bearer {_login(client, 'csr-unverified@test.com', 'password123')}"}
+        r = client.post(f"/csr/proposals/{proposal_id}/approve", headers=csr)
+        assert r.status_code == 409, r.text
+        assert r.json()["detail"]["blockers"]
+        assert _commitment_count(db, proposal_id) == 0

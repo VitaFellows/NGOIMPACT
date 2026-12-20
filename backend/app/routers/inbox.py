@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app.deps import get_current_user
 from app.domain.conversations import ADMIN, DONOR, ORG, AccessScope, scope_for
+from app.domain.visibility import CSR_VISIBLE_PROPOSAL_STATUSES
 from app.models import (
     Conversation,
     ConversationKind,
@@ -47,11 +48,6 @@ INBOX_MAX_LIMIT = 200
 # Offset paging merges two stores, so each page reads up to offset + limit rows from each.
 INBOX_MAX_OFFSET = 5000
 
-# The proposal statuses a funder may see. The platform pre-screens every proposal before
-# the CSR sees it (POST /admin/proposals/{id}/decisions): SUBMITTED is still waiting for
-# that, and ADMIN_REJECTED never cleared it. An allow-list, so a status added later stays
-# hidden from the CSR until someone decides otherwise.
-CSR_VISIBLE_PROPOSAL_STATUSES = ("PENDING_CSR", "CHANGES_REQUESTED", "APPROVED")
 
 
 def _preview(content: str) -> str:

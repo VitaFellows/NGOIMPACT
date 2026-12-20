@@ -21,6 +21,12 @@ PUBLIC_NGO_FILTER = (
 # future COMPLETED) to make it public on every public campaign route at once.
 PUBLIC_CAMPAIGN_STATUSES: tuple[str, ...] = ("LIVE",)
 
+# The proposal statuses a funder may see. The platform pre-screens every proposal before
+# the CSR sees it (POST /admin/proposals/{id}/decisions): SUBMITTED is still waiting for
+# that, and ADMIN_REJECTED never cleared it. An allow-list, so a status added later stays
+# hidden from the CSR until someone decides otherwise.
+CSR_VISIBLE_PROPOSAL_STATUSES: tuple[str, ...] = ("PENDING_CSR", "CHANGES_REQUESTED", "APPROVED")
+
 
 def public_campaign(db: Session, campaign_id: str) -> Campaign | None:
     """The campaign if the public may see it, and so donate to or share it; otherwise None.

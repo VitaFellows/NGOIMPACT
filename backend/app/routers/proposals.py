@@ -1,8 +1,8 @@
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import and_, select
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import and_, select, tuple_
 from sqlalchemy.orm import Session
 
 from app.audit import record_audit
@@ -15,6 +15,13 @@ from app.services.notifications import (
     notify_on_changes_requested,
 )
 from app.domain.compliance import require_compliance_documents
+from app.domain.visibility import CSR_VISIBLE_PROPOSAL_STATUSES
+from app.routers.conversations import (
+    MESSAGES_DEFAULT_LIMIT,
+    MESSAGES_MAX_LIMIT,
+    enforce_message_limit,
+)
+from app.routers.opportunities import require_verified_csr
 from app.models import (
     ApprovalRequest,
     Commitment,
@@ -276,6 +283,9 @@ def approve_proposal(
 
     opp = db.get(Opportunity, proposal.opportunity_id)
     require_membership(db, user, opp.org_id, allowed_roles=MANAGE)
+    # Committing money is the funder's strongest act: like publishing and shortlisting,
+    # it needs a CSR organisation the platform has verified.
+    require_verified_csr(db, opp.org_id, "approve proposals")
 
     # Lock the version row: two approvals, or an approval racing an NGO revision, are
     # serialized here, so the checks below see the other request's committed result.
@@ -688,13 +698,20 @@ def _approved_commitment(db: Session, proposal: Proposal) -> Commitment:
 
 
 def _party_for_proposal(db: Session, user: User, proposal: Proposal) -> str:
-    """Return 'NGO' or 'CSR' for a user entitled to see this proposal, else 404/403."""
+    """Return 'NGO' or 'CSR' for a user entitled to see this proposal, else 404.
+
+    The NGO side sees its own proposal in every state. The funder side sees it only once
+    the platform pre-screen has cleared it (CSR_VISIBLE_PROPOSAL_STATUSES), the same rule
+    as the CSR proposal list and the inbox; before that it is the same 404 as an unknown id.
+    """
     opp = db.get(Opportunity, proposal.opportunity_id)
     try:
         require_membership(db, user, proposal.ngo_id)
         return "NGO"
     except HTTPException:
         require_membership(db, user, opp.org_id)
+        if proposal.status not in CSR_VISIBLE_PROPOSAL_STATUSES:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Proposal not found")
         return "CSR"
 
 
@@ -1051,29 +1068,35 @@ def set_receivables(
 @router.get("/proposals/{proposal_id}/messages", response_model=list[ProposalMessageOut])
 def get_proposal_messages(
     proposal_id: str,
+    limit: int = Query(default=MESSAGES_DEFAULT_LIMIT, ge=1, le=MESSAGES_MAX_LIMIT),
+    before: str | None = Query(default=None, max_length=36, description="Return messages older than this message id"),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[ProposalMessageOut]:
+    """The latest `limit` messages of the thread, oldest first. Pass the first message's id
+    as `before` to page back through older ones."""
     proposal = db.get(Proposal, proposal_id)
     if proposal is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Proposal not found")
-
-    # Check user has access (member of NGO or CSR org)
-    opp = db.get(Opportunity, proposal.opportunity_id)
-    try:
-        require_membership(db, user, proposal.ngo_id)
-    except HTTPException:
-        require_membership(db, user, opp.org_id)
+    _party_for_proposal(db, user, proposal)
 
     # Read across every version of this proposal, not just the row addressed in the URL.
     # Each revision creates a new `proposals` row, and messages are stored against the row
     # id that was current when they were sent -- so a thread keyed to one row loses the
     # whole negotiation the moment the NGO submits the revision that negotiation asked for.
-    messages = db.scalars(
-        select(ProposalMessage)
-        .where(ProposalMessage.proposal_id.in_(_family_version_ids(db, proposal)))
-        .order_by(ProposalMessage.created_at.asc())
+    family = _family_version_ids(db, proposal)
+    query = select(ProposalMessage).where(ProposalMessage.proposal_id.in_(family))
+    if before is not None:
+        anchor = db.get(ProposalMessage, before)
+        if anchor is None or anchor.proposal_id not in family:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Message not found")
+        query = query.where(
+            tuple_(ProposalMessage.created_at, ProposalMessage.id) < tuple_(anchor.created_at, anchor.id)
+        )
+    newest_first = db.scalars(
+        query.order_by(ProposalMessage.created_at.desc(), ProposalMessage.id.desc()).limit(limit)
     ).all()
+    messages = list(reversed(newest_first))
 
     return [
         ProposalMessageOut(
@@ -1101,26 +1124,12 @@ def send_proposal_message(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Proposal not found")
 
     opp = db.get(Opportunity, proposal.opportunity_id)
-
-    # Determine sender type and verify access
-    ngo_org = db.scalar(
-        select(Organization)
-        .join(Membership)
-        .where(Membership.user_id == user.id, Organization.org_type == OrgType.NGO)
-    )
-
-    csr_org = db.scalar(
-        select(Organization)
-        .join(Membership)
-        .where(Membership.user_id == user.id, Organization.org_type == OrgType.CSR)
-    )
-
-    if ngo_org and ngo_org.id == proposal.ngo_id:
-        sender_type = "NGO"
-    elif csr_org and csr_org.id == opp.org_id:
-        sender_type = "CSR"
-    else:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "User not authorized to message on this proposal")
+    # The side is decided by membership of this proposal's own NGO or funder, never by
+    # "the first NGO/CSR org this user belongs to", which is unordered and can be an org
+    # someone else added the user to.
+    sender_type = _party_for_proposal(db, user, proposal)
+    # One hourly message budget per person, shared with direct conversations.
+    enforce_message_limit(user)
 
     message = ProposalMessage(
         proposal_id=proposal_id,
@@ -1149,7 +1158,7 @@ def send_proposal_message(
         resource_type="proposal",
         resource_id=proposal_id,
         actor_user_id=user.id,
-        org_id=ngo_org.id if ngo_org else opp.org_id,
+        org_id=proposal.ngo_id if sender_type == "NGO" else opp.org_id,
         details={"sender_type": sender_type},
     )
 
@@ -1179,12 +1188,7 @@ def get_proposal_timeline(
     if proposal is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Proposal not found")
 
-    # Check user has access
-    opp = db.get(Opportunity, proposal.opportunity_id)
-    try:
-        require_membership(db, user, proposal.ngo_id)
-    except HTTPException:
-        require_membership(db, user, opp.org_id)
+    _party_for_proposal(db, user, proposal)
 
     timeline = db.scalar(
         select(ProposalTimeline).where(ProposalTimeline.proposal_id == proposal_id)
