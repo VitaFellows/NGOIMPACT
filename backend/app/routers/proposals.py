@@ -71,6 +71,23 @@ def _family_version_ids(db: Session, proposal: Proposal) -> list[str]:
     )
 
 
+def _family_is_committed(db: Session, proposal: Proposal) -> bool:
+    """True once any version of this proposal is approved or has a funding commitment.
+
+    `commitments` is unique per version row, not per proposal family, so without this
+    check a revision of an approved proposal could be approved again and commit the money
+    a second time.
+    """
+    family = _family_version_ids(db, proposal)
+    approved = db.scalar(
+        select(Proposal.id).where(Proposal.id.in_(family), Proposal.status == "APPROVED").limit(1)
+    )
+    if approved is not None:
+        return True
+    committed = db.scalar(select(Commitment.id).where(Commitment.proposal_id.in_(family)).limit(1))
+    return committed is not None
+
+
 # NGO routes
 @router.post("/ngo/proposals", response_model=ProposalOut, status_code=status.HTTP_201_CREATED)
 def submit_proposal(
@@ -110,7 +127,16 @@ def submit_proposal(
             Proposal.ngo_id == ngo_org.id,
             Proposal.is_current == True,
         )
+        # Locked so a revision and a CSR approval of the same proposal cannot interleave:
+        # whichever takes the row first decides, and the other sees its result.
+        .with_for_update()
     )
+    if existing is not None and _family_is_committed(db, existing):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "This proposal has already been approved and funded, so it cannot be revised. "
+            "Agree changes with the funder in the message thread instead.",
+        )
 
     proposal_id = existing.proposal_id if existing else str(uuid.uuid4())
     version_num = (existing.version_num + 1) if existing else 1
@@ -251,12 +277,26 @@ def approve_proposal(
     opp = db.get(Opportunity, proposal.opportunity_id)
     require_membership(db, user, opp.org_id, allowed_roles=MANAGE)
 
+    # Lock the version row: two approvals, or an approval racing an NGO revision, are
+    # serialized here, so the checks below see the other request's committed result.
+    db.refresh(proposal, with_for_update=True)
+
     if proposal.status == "APPROVED":
         return _proposal_out(proposal)
     if proposal.status != "PENDING_CSR":
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             f"This proposal is {proposal.status} and is not yet available for your approval",
+        )
+    if not proposal.is_current:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "The NGO has submitted a newer version of this proposal. Review that version instead.",
+        )
+    if _family_is_committed(db, proposal):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "Another version of this proposal has already been approved and funded.",
         )
 
     requested = proposal.budget_requested

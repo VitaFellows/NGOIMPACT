@@ -589,3 +589,98 @@ class TestProposalAdminPreScreen:
             headers={"Authorization": f"Bearer {admin_token}"},
         )
         assert r.status_code == 409
+
+
+def _clear_for_csr(client, admin_token: str, proposal_id: str) -> None:
+    r = client.post(
+        f"/admin/proposals/{proposal_id}/decisions", json={"decision": "PENDING_CSR"},
+        headers={"Authorization": f"Bearer {admin_token}"},
+    )
+    assert r.status_code == 200, r.text
+
+
+def _resubmit(client, db: Session, proposal_id: str):
+    opp_id = db.get(Proposal, proposal_id).opportunity_id
+    token = _login(client, "ngo@test.com", "password123")
+    return client.post(
+        "/ngo/proposals",
+        json={
+            "opportunity_id": opp_id,
+            "problem_statement": "Rural communities lack access to healthcare",
+            "solution": "Two mobile clinics with telemedicine",
+            "budget_requested": 2000000,
+            "timeline": "12 months",
+            "expected_outcomes": "Serve 20,000 beneficiaries",
+        },
+        headers={"Authorization": f"Bearer {token}"},
+    )
+
+
+def _commitment_count(db: Session, proposal_id: str) -> int:
+    family_key = db.get(Proposal, proposal_id).proposal_id
+    family = db.scalars(select(Proposal.id).where(Proposal.proposal_id == family_key)).all()
+    return len(db.scalars(select(Commitment).where(Commitment.proposal_id.in_(family))).all())
+
+
+class TestProposalIsFundedOnce:
+    """A proposal family is committed at most once, whatever versions exist."""
+
+    def test_approved_proposal_cannot_be_revised(self, client, ngo_user, approved_ngo, db: Session):
+        proposal_id, csr_org = _submit_proposal(client, db, ngo_user, approved_ngo)
+        _clear_for_csr(client, _admin_token(client, db), proposal_id)
+        _add_csr_member(db, csr_org, "csr-funder@test.com")
+        csr_token = _login(client, "csr-funder@test.com", "password123")
+        r = client.post(f"/csr/proposals/{proposal_id}/approve", headers={"Authorization": f"Bearer {csr_token}"})
+        assert r.status_code == 200, r.text
+
+        r = _resubmit(client, db, proposal_id)
+        assert r.status_code == 409, r.text
+        db.expire_all()
+        assert db.get(Proposal, proposal_id).is_current is True
+        assert _commitment_count(db, proposal_id) == 1
+
+    def test_csr_cannot_approve_a_superseded_version(self, client, ngo_user, approved_ngo, db: Session):
+        proposal_id, csr_org = _submit_proposal(client, db, ngo_user, approved_ngo)
+        _clear_for_csr(client, _admin_token(client, db), proposal_id)
+        r = _resubmit(client, db, proposal_id)
+        assert r.status_code == 201, r.text
+
+        _add_csr_member(db, csr_org, "csr-stale@test.com")
+        csr_token = _login(client, "csr-stale@test.com", "password123")
+        r = client.post(f"/csr/proposals/{proposal_id}/approve", headers={"Authorization": f"Bearer {csr_token}"})
+        assert r.status_code == 409, r.text
+        db.expire_all()
+        assert db.get(Proposal, proposal_id).status == "PENDING_CSR"
+        assert _commitment_count(db, proposal_id) == 0
+
+    def test_second_version_is_refused_when_an_earlier_one_was_funded(self, client, ngo_user, approved_ngo, db: Session):
+        # Rows written before the revision guard existed: version 1 approved and funded,
+        # version 2 current and cleared for the CSR. Approving version 2 must not fund again.
+        proposal_id, csr_org = _submit_proposal(client, db, ngo_user, approved_ngo)
+        admin_token = _admin_token(client, db)
+        _clear_for_csr(client, admin_token, proposal_id)
+        r = _resubmit(client, db, proposal_id)
+        assert r.status_code == 201, r.text
+        second_id = r.json()["id"]
+        _clear_for_csr(client, admin_token, second_id)
+
+        first = db.get(Proposal, proposal_id)
+        first.status = "APPROVED"
+        db.add(Commitment(proposal_id=first.id, amount_minor=2000000, status="CONFIRMED"))
+        db.commit()
+
+        _add_csr_member(db, csr_org, "csr-legacy@test.com")
+        csr_token = _login(client, "csr-legacy@test.com", "password123")
+        r = client.post(f"/csr/proposals/{second_id}/approve", headers={"Authorization": f"Bearer {csr_token}"})
+        assert r.status_code == 409, r.text
+        assert _commitment_count(db, proposal_id) == 1
+
+    def test_repeated_approval_of_the_same_version_commits_once(self, client, ngo_user, approved_ngo, db: Session):
+        proposal_id, csr_org = _submit_proposal(client, db, ngo_user, approved_ngo)
+        _clear_for_csr(client, _admin_token(client, db), proposal_id)
+        _add_csr_member(db, csr_org, "csr-twice@test.com")
+        csr_token = _login(client, "csr-twice@test.com", "password123")
+        for _ in range(2):
+            r = client.post(f"/csr/proposals/{proposal_id}/approve", headers={"Authorization": f"Bearer {csr_token}"})
+            assert r.status_code == 200, r.text
+        assert _commitment_count(db, proposal_id) == 1
