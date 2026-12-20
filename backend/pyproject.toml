@@ -34,7 +34,8 @@ dependencies = [
 ]
 
 [build-system]
-requires = ["setuptools>=68"]
+# 84.1.0 fixes GHSA-xmj3-9gf7-h52w (Windows legacy wheel install writes outside the target dir).
+requires = ["setuptools>=84.1.0"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
@@ -42,7 +43,8 @@ build-backend = "setuptools.build_meta"
 packages = ["app", "app.routers", "app.domain", "app.documents", "app.ai", "app.services"]
 
 [project.optional-dependencies]
-dev = ["pytest==8.*"]
+# 9.0.3 fixes PYSEC-2026-1845 (predictable /tmp/pytest-of-{user} directory on shared UNIX hosts).
+dev = ["pytest>=9.0.3,<10"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
