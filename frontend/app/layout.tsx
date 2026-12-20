@@ -1,13 +1,20 @@
 import type { Metadata } from "next";
-import { IBM_Plex_Mono, Source_Sans_3, Space_Grotesk } from "next/font/google";
+import localFont from "next/font/local";
 import Link from "next/link";
 import "./globals.css";
 import { OnboardingRail } from "@/components/OnboardingRail";
 import { SiteNav } from "@/components/SiteNav";
 
-const display = Space_Grotesk({ subsets: ["latin"], variable: "--font-display", weight: ["500", "600", "700"] });
-const body = Source_Sans_3({ subsets: ["latin"], variable: "--font-body", weight: ["400", "500", "600", "700"] });
-const mono = IBM_Plex_Mono({ subsets: ["latin"], variable: "--font-mono", weight: ["400", "500"] });
+// Stored in app/fonts (see its README) so the build never downloads from Google Fonts.
+const spaceGrotesk = localFont({ src: "./fonts/SpaceGrotesk-latin-var.woff2", weight: "500 700", variable: "--font-display" });
+const sourceSans3 = localFont({ src: "./fonts/SourceSans3-latin-var.woff2", weight: "400 700", variable: "--font-body" });
+const ibmPlexMono = localFont({
+  src: [
+    { path: "./fonts/IBMPlexMono-latin-400.woff2", weight: "400" },
+    { path: "./fonts/IBMPlexMono-latin-500.woff2", weight: "500" },
+  ],
+  variable: "--font-mono",
+});
 
 export const metadata: Metadata = {
   title: "Imparency",
@@ -16,7 +23,7 @@ export const metadata: Metadata = {
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
-    <html lang="en" className={`${display.variable} ${body.variable} ${mono.variable}`}>
+    <html lang="en" className={`${spaceGrotesk.variable} ${sourceSans3.variable} ${ibmPlexMono.variable}`}>
       <body className="min-h-screen font-sans antialiased">
         <header className="sticky top-0 z-40 border-b-2 border-navy bg-paper/90 backdrop-blur-sm">
           <nav className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-x-6 gap-y-3 px-4 py-5" aria-label="Primary">
