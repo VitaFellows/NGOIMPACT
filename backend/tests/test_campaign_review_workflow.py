@@ -62,7 +62,7 @@ def _pending(client, token: str) -> str:
 def _add_member(client, owner_token: str, org_id: str, email: str, role: str) -> str:
     token = user_token(client, email)
     r = client.post(f"/orgs/{org_id}/members", json={"email": email, "role": role}, headers=auth(owner_token))
-    assert r.status_code == 201, r.text
+    assert r.status_code == 202, r.text
     return token
 
 
