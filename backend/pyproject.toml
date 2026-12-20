@@ -2,7 +2,7 @@
 name = "vitainspire-backend"
 version = "0.1.0"
 description = "Imparency backend: identity, tenancy, verification, audit (foundation slice)"
-requires-python = ">=3.11"
+requires-python = ">=3.11.13"
 dependencies = [
   # 0.141 is the newest line without the opentelemetry-api runtime dependency added in 0.142.
   # It lets Starlette move to 1.x (fastapi 0.115 held it at 0.46.2).

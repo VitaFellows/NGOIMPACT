@@ -29,6 +29,19 @@ services:
         value: "10485760"
       - key: VITA_LLM_API_KEY
         sync: false # set manually in the Render dashboard -- never stored in this file
+      # Proxies you control in front of the API: 1 for Render's router alone, 2 when all traffic
+      # comes through the Vercel /api rewrite. Unset (0) makes every user share one rate-limit
+      # bucket. See README, "Rate limiting behind proxies".
+      - key: VITA_TRUSTED_PROXY_HOPS
+        sync: false
+      # Razorpay. Without the key secret, payments run in sandbox mode (demo only); without the
+      # webhook secret, the webhook answers 503. Set in the dashboard, never in this file.
+      - key: RAZORPAY_KEY_ID
+        sync: false
+      - key: RAZORPAY_KEY_SECRET
+        sync: false
+      - key: RAZORPAY_WEBHOOK_SECRET
+        sync: false
 
 databases:
   - name: imparency-db
