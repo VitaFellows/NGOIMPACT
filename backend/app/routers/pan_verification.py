@@ -8,6 +8,7 @@ from app.audit import record_audit
 from app.config import settings
 from app.db import get_db
 from app.deps import get_current_user
+from app.documents.upload_guard import AuthenticatedUploadRoute, enforce_pan_quota, store_or_refuse
 from app.documents.validation import UploadError, safe_filename, validate_upload
 from app.domain.pan import PanFormatError, is_pan_verified, normalize_pan
 from app.models import PanVerification, PanVerificationDecision, User
@@ -56,7 +57,6 @@ def _out(sub: PanVerification, latest: DecisionOut | None) -> PanVerificationOut
     )
 
 
-@router.post("", response_model=PanVerificationOut, status_code=status.HTTP_201_CREATED)
 def upload_pan(
     pan_number: str = Form(...),
     file: UploadFile = File(...),
@@ -68,13 +68,16 @@ def upload_pan(
     except PanFormatError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc))
 
-    # Read one byte past the limit so an oversized file is detected without loading an unbounded body.
+    # BodySizeLimitMiddleware (app.main) has already held the whole request to the upload limit plus
+    # the multipart envelope. Reading one byte past the limit detects a file that is over it.
     content = file.file.read(settings.max_upload_bytes + 1)
     try:
         content_type = validate_upload(content, file.content_type or "", settings.max_upload_bytes)
     except UploadError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc))
 
+    # Takes a row lock on the user, held until commit, so concurrent uploads count correctly.
+    enforce_pan_quota(db, user.id)
     digest = hashlib.sha256(content).hexdigest()
     duplicate = db.scalar(
         select(PanVerification.id).where(PanVerification.user_id == user.id, PanVerification.sha256 == digest)
@@ -83,7 +86,7 @@ def upload_pan(
         raise HTTPException(status.HTTP_409_CONFLICT, "This exact file has already been submitted for PAN verification")
 
     storage = get_storage()
-    key = storage.put(content)
+    key = store_or_refuse(storage, content)
     try:
         sub = PanVerification(
             user_id=user.id,
@@ -110,6 +113,18 @@ def upload_pan(
         storage.delete(key)
         raise
     return _out(sub, None)
+
+
+# Registered here rather than with @router.post so that this route alone authenticates and
+# rate-limits the caller before its multipart body is parsed (see app.documents.upload_guard).
+router.add_api_route(
+    "",
+    upload_pan,
+    methods=["POST"],
+    response_model=PanVerificationOut,
+    status_code=status.HTTP_201_CREATED,
+    route_class_override=AuthenticatedUploadRoute,
+)
 
 
 @router.get("", response_model=list[PanVerificationOut])

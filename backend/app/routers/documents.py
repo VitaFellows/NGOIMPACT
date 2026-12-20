@@ -10,6 +10,7 @@ from app.audit import record_audit
 from app.config import settings
 from app.db import get_db
 from app.deps import get_current_user, require_membership
+from app.documents.upload_guard import AuthenticatedUploadRoute, enforce_document_quota, store_or_refuse
 from app.documents.validation import UploadError, safe_filename, validate_upload
 from app.models import Document, DocumentReviewDecision, DocumentType, Organization, OrgType, ReviewStatus, Role, User
 from app.schemas import DecisionOut, DocumentOut
@@ -74,7 +75,8 @@ def file_response(content: bytes, content_type: str, filename: str) -> Response:
     )
 
 
-@router.post("", response_model=DocumentOut, status_code=status.HTTP_201_CREATED)
+# Registered with route_class_override (below the function) so that the caller is
+# authenticated and rate-limited before the multipart body is parsed (see app.documents.upload_guard).
 def upload_document(
     org_id: str,
     doc_type: DocumentType = Form(...),
@@ -91,13 +93,17 @@ def upload_document(
     if org.org_type is not OrgType.NGO:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Compliance documents are collected for NGO organizations")
 
-    # Read one byte past the limit so an oversized file is detected without loading an unbounded body.
+    # BodySizeLimitMiddleware (app.main) has already held the whole request to the upload limit plus
+    # the multipart envelope. Reading one byte past the limit detects a file that is over it.
     content = file.file.read(settings.max_upload_bytes + 1)
     try:
         content_type = validate_upload(content, file.content_type or "", settings.max_upload_bytes)
     except UploadError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc))
 
+    # Takes row locks on the user and the organization, held until commit, so concurrent
+    # uploads count correctly.
+    enforce_document_quota(db, user.id, org_id, doc_type)
     digest = hashlib.sha256(content).hexdigest()
     # Scoped to the document type: the same scanned page can legitimately serve as evidence
     # for two different document types, but re-uploading it for the same type is a duplicate.
@@ -115,7 +121,7 @@ def upload_document(
         )
 
     storage = get_storage()
-    key = storage.put(content)
+    key = store_or_refuse(storage, content)
     try:
         doc = Document(
             org_id=org_id,
@@ -147,6 +153,16 @@ def upload_document(
         storage.delete(key)
         raise
     return _doc_out(doc, None)
+
+
+router.add_api_route(
+    "",
+    upload_document,
+    methods=["POST"],
+    response_model=DocumentOut,
+    status_code=status.HTTP_201_CREATED,
+    route_class_override=AuthenticatedUploadRoute,
+)
 
 
 @router.get("", response_model=list[DocumentOut])

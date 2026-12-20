@@ -2,10 +2,19 @@
 
 import os
 import re
+import shutil
 import uuid
 from pathlib import Path
 
 _KEY = re.compile(r"^[0-9a-f]{32}$")
+
+# Uploads stop while the storage volume has less than this free after the write, so a flood
+# of uploads cannot fill the disk that other writes on the same volume depend on.
+MIN_FREE_BYTES = 100 * 1024 * 1024
+
+
+class StorageFullError(OSError):
+    """Raised by put() instead of writing when the volume is nearly full."""
 
 
 class LocalDocumentStorage:
@@ -21,6 +30,8 @@ class LocalDocumentStorage:
         return self.root / key[:2] / key
 
     def put(self, content: bytes) -> str:
+        if shutil.disk_usage(self.root).free - len(content) < MIN_FREE_BYTES:
+            raise StorageFullError("Document storage is nearly full")
         key = uuid.uuid4().hex
         path = self._path(key)
         path.parent.mkdir(parents=True, exist_ok=True)
