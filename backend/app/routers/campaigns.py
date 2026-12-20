@@ -660,25 +660,41 @@ async def suggest_campaign_from_website(
     rather than invented, so no sentence is attributed to the NGO unless their site
     actually said it.
     """
-    ngo_org = db.scalar(
-        select(Organization)
-        .join(Membership)
-        .where(Membership.user_id == user.id, Organization.org_type == OrgType.NGO)
-    )
-    if ngo_org is None:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "User must be a member of an NGO organization")
-    require_membership(db, user, ngo_org.id, allowed_roles=MANAGE)
+    from fastapi.concurrency import run_in_threadpool
 
-    url = (payload.website_url if payload else None) or ""
-    if not url:
-        profile = db.scalar(select(NgoProfile).where(NgoProfile.org_id == ngo_org.id))
-        url = (profile.website if profile else None) or ""
+    from app.services.website_extractor import limit_website_fetches
+
+    def authorize_and_find_url() -> tuple[str, str]:
+        # Database work runs in a worker thread, not on the event loop.
+        ngo_org = db.scalar(
+            select(Organization)
+            .join(Membership)
+            .where(Membership.user_id == user.id, Organization.org_type == OrgType.NGO)
+        )
+        if ngo_org is None:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "User must be a member of an NGO organization")
+        require_membership(db, user, ngo_org.id, allowed_roles=MANAGE)
+
+        url = (payload.website_url if payload else None) or ""
+        if not url:
+            profile = db.scalar(select(NgoProfile).where(NgoProfile.org_id == ngo_org.id))
+            url = (profile.website if profile else None) or ""
+        user_id = user.id
+        # Nothing below reads the database: return its connection before the network fetch,
+        # so slow sites cannot hold pooled connections.
+        db.close()
+        return user_id, url
+
+    user_id, url = await run_in_threadpool(authorize_and_find_url)
     if not url:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             "Add your website to your profile first, or pass one in, so there is something to read.",
         )
 
+    # Per-user limit; fetch_website goes through the shared safe fetcher (https only, public
+    # addresses only, bounded size and time).
+    limit_website_fetches(user_id)
     data = await fetch_website(url)
     if data is None:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, f"Could not fetch or read {url}")
