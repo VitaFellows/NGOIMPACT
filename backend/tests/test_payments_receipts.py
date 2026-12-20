@@ -3,7 +3,10 @@
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import Campaign, EmailQueue, Organization, SentEmail, TaxReceipt
+from app.models import (
+    Campaign, Document, DocumentReviewDecision, DocumentType, EmailQueue, Organization, ReviewStatus, SentEmail,
+    TaxReceipt, User, VerificationStatus,
+)
 from app.routers import payments
 from tests.helpers import WEBHOOK_SECRET, auth, login, make_platform_admin, post_webhook, user_token
 
@@ -19,6 +22,7 @@ def _ngo_with_campaign(client) -> tuple[str, str]:
         json={"mission": "Clean water for all.", "registration_number": "REG-123", "section_80g_number": "80G-456"},
         headers=auth(ngo_token),
     )
+    _make_80g_eligible(ngo_org, "owner@ngo.org")
     with SessionLocal() as db:
         campaign = Campaign(
             ngo_id=ngo_org, title="Clean Water", description="Wells.", mission="Safe water.",
@@ -29,6 +33,25 @@ def _ngo_with_campaign(client) -> tuple[str, str]:
         db.commit()
         campaign_id = campaign.id
     return ngo_org, campaign_id
+
+
+def _make_80g_eligible(org_id: str, owner_email: str) -> None:
+    """A platform-verified NGO with a reviewer-approved Section 80G document: one that may issue 80G certificates."""
+    with SessionLocal() as db:
+        owner_id = db.scalar(select(User.id).where(User.email == owner_email))
+        db.get(Organization, org_id).verification_status = VerificationStatus.APPROVED
+        doc = Document(
+            org_id=org_id, doc_type=DocumentType.SECTION_80G, title="80G approval", original_filename="80g.pdf",
+            content_type="application/pdf", size_bytes=1024, sha256=f"sha-80g-{org_id}", storage_key=f"80g-{org_id}",
+            uploaded_by_user_id=owner_id, review_status=ReviewStatus.APPROVED,
+        )
+        db.add(doc)
+        db.flush()
+        db.add(DocumentReviewDecision(
+            document_id=doc.id, reviewer_user_id=owner_id, decision=ReviewStatus.APPROVED,
+            reason="Valid 80G approval", previous_status=ReviewStatus.PENDING_REVIEW,
+        ))
+        db.commit()
 
 
 def _admin(client):

@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from app.audit import record_audit
 from app.db import get_db
 from app.deps import get_current_user, get_current_user_optional, require_membership
-from app.domain.donation import DonationError, validate_target
+from app.domain.donation import DonationError, DonationTargetUnavailable, validate_target
 from app.models import Donation, NgoProfile, Organization, Project, User
 from app.schemas import BillingAddressIn, DonationIn, DonationOut
 
@@ -42,6 +42,9 @@ def donate(
     amount_minor = int(payload.amount * 100)
     try:
         validate_target(org, profile.status if profile else None, project, amount_minor)
+    except DonationTargetUnavailable as exc:
+        # One status and message for every reason the org cannot receive donations.
+        raise HTTPException(status.HTTP_404_NOT_FOUND, str(exc))
     except DonationError as exc:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc))
 

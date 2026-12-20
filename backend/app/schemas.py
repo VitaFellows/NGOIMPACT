@@ -1,8 +1,9 @@
 from datetime import date, datetime
 from decimal import Decimal
 
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
+from app.domain.money import MAX_DONATION_MINOR
 from app.models import DocumentType, OrgType, ProfileStatus, ProjectStatus, ReviewStatus, Role, VerificationStatus
 
 
@@ -398,7 +399,13 @@ class DonationIn(BaseModel):
     donor_name: str = Field(min_length=1, max_length=200)
     donor_email: EmailStr
     billing_address: BillingAddressIn
-    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2, description="Amount in whole currency units, e.g. rupees")
+    amount: Decimal = Field(
+        gt=0,
+        le=Decimal(MAX_DONATION_MINOR) / 100,
+        max_digits=12,
+        decimal_places=2,
+        description="Amount in whole currency units, e.g. rupees",
+    )
     currency: str = Field(default="INR", min_length=3, max_length=3)
     project_id: str | None = Field(default=None)
     message: str | None = Field(default=None, max_length=500)
@@ -854,6 +861,39 @@ class CampaignOut(BaseModel):
     published_at: datetime | None = None
 
 
+class PublicCampaignOut(BaseModel):
+    """A campaign as the public sees it: CampaignOut without the reviewer's notes.
+
+    rejection_reason and admin_notes are written by platform reviewers for the NGO and are
+    never part of a public projection, even after the campaign goes LIVE.
+    """
+    id: str
+    ngo_id: str
+    ngo_name: str
+    ngo_sectors: list[str]
+    ngo_geographies: list[str]
+    title: str
+    description: str
+    mission: str
+    beneficiary_count: int | None = None
+    beneficiary_description: str
+    impact_statement: str
+    budget_total: int
+    currency: str
+    budget_breakdown: dict | None = None
+    duration_months: int
+    status: str
+    hero_image_url: str | None = None
+    images: list[str]
+    view_count: int
+    donation_count: int
+    amount_raised: int
+    verification_status: str
+    verified_at: datetime | None = None
+    created_at: datetime
+    published_at: datetime | None = None
+
+
 class CampaignReviewOut(BaseModel):
     id: str
     campaign_id: str
@@ -876,7 +916,7 @@ class CampaignDonationIn(BaseModel):
     donation_type_id: str
     donor_name: str = Field(min_length=2, max_length=200)
     donor_email: EmailStr
-    amount: int = Field(gt=0)
+    amount: int = Field(gt=0, le=MAX_DONATION_MINOR, description="Integer minor units (paise)")
     currency: str = Field(default="INR", min_length=3, max_length=3)
     message: str | None = Field(default=None, max_length=500)
     is_anonymous: bool = False
@@ -1052,7 +1092,7 @@ class PaymentInitiateIn(BaseModel):
     campaign_id: str
     donor_name: str
     donor_email: EmailStr
-    amount_minor: int = Field(gt=0)  # Amount in paise
+    amount_minor: int = Field(gt=0, le=MAX_DONATION_MINOR)  # Amount in paise
     is_recurring: bool = Field(default=False)
     recurring_frequency: str | None = Field(default=None, pattern="^(MONTHLY|QUARTERLY|YEARLY)$")
 
@@ -1097,7 +1137,7 @@ class RecurringDonationIn(BaseModel):
     campaign_id: str
     donor_name: str
     donor_email: EmailStr
-    amount_minor: int = Field(gt=0)
+    amount_minor: int = Field(gt=0, le=MAX_DONATION_MINOR)  # Per instalment, in paise
     frequency: str = Field(pattern="^(MONTHLY|QUARTERLY|YEARLY)$")
 
 
@@ -1143,9 +1183,15 @@ class TaxReceiptOut(BaseModel):
 
 
 class TaxReceiptGenerateIn(BaseModel):
-    """Request to generate tax receipt."""
+    """Ask for the 80G certificate of one of your completed payments.
+
+    There is deliberately no PAN field: the certificate always carries the donor's approved
+    PAN verification. Unknown fields are refused, so a client still sending donor_pan learns
+    that it is not used instead of believing it was printed.
+    """
+    model_config = ConfigDict(extra="forbid")
+
     payment_id: str
-    donor_pan: str | None = Field(default=None, max_length=20)
 
 
 class SocialShareIn(BaseModel):

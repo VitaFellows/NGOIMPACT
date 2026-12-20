@@ -655,7 +655,9 @@ class Campaign(Base):
     images: Mapped[list] = mapped_column(JSON, default=list)
     view_count: Mapped[int] = mapped_column(Integer, default=0)
     donation_count: Mapped[int] = mapped_column(Integer, default=0)
-    amount_raised: Mapped[int] = mapped_column(Integer, default=0)
+    # Running total of completed payments, in paise. BIGINT so that no number of payments can
+    # overflow it (an int4 total capped at about ₹2.1 crore would make every later payment fail).
+    amount_raised: Mapped[int] = mapped_column(BigInteger, default=0)
     is_ai_reviewed: Mapped[bool] = mapped_column(default=False)
     ai_review_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
     ai_flags: Mapped[list] = mapped_column(JSON, default=list)
@@ -910,7 +912,7 @@ class RecurringDonation(Base):
     status: Mapped[str] = mapped_column(String(20), default="ACTIVE", index=True)  # ACTIVE, PAUSED, CANCELLED
     next_billing_date: Mapped[date] = mapped_column(Date)
     total_payments: Mapped[int] = mapped_column(Integer, default=0)
-    total_amount_paid: Mapped[int] = mapped_column(Integer, default=0)
+    total_amount_paid: Mapped[int] = mapped_column(BigInteger, default=0)  # Running total, paise
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     activated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     paused_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
