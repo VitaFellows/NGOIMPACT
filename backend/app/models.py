@@ -2,7 +2,22 @@ import enum
 import uuid
 from datetime import date, datetime
 
-from sqlalchemy import JSON, BigInteger, Date, DateTime, Enum, ForeignKey, Identity, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    Date,
+    DateTime,
+    Enum,
+    ForeignKey,
+    Identity,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db import Base
@@ -324,6 +339,9 @@ class Donation(Base):
     currency: Mapped[str] = mapped_column(String(3), default="INR")
     message: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # Added by migration 0008; nothing writes them yet (donations are append-only).
+    email_notification_sent: Mapped[bool] = mapped_column(Boolean, server_default="false", default=False)
+    email_notification_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class Opportunity(Base):
@@ -412,10 +430,13 @@ class Proposal(Base):
     """NGO proposal (versioned)."""
 
     __tablename__ = "proposals"
-    __table_args__ = (UniqueConstraint("proposal_id", "version_num", name="uq_proposal_version"),)
+    __table_args__ = (
+        UniqueConstraint("proposal_id", "version_num", name="uq_proposal_version"),
+        Index("ix_proposals_current", "proposal_id", "is_current"),
+    )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    proposal_id: Mapped[str] = mapped_column(String(36), index=True)
+    proposal_id: Mapped[str] = mapped_column(String(36))
     opportunity_id: Mapped[str] = mapped_column(ForeignKey("opportunities.id"), index=True)
     ngo_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), index=True)
     version_num: Mapped[int] = mapped_column(Integer, default=1)
@@ -434,6 +455,7 @@ class ApprovalRequest(Base):
     """Generic approval state machine."""
 
     __tablename__ = "approval_requests"
+    __table_args__ = (Index("ix_approval_requests_subject_type", "subject_type", "subject_id"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     subject_type: Mapped[str] = mapped_column(String(50))
@@ -451,10 +473,11 @@ class Commitment(Base):
     """Intent to fund (before ledger entry)."""
 
     __tablename__ = "commitments"
-    __table_args__ = (UniqueConstraint("proposal_id", name="uq_commitment_proposal_id"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    proposal_id: Mapped[str] = mapped_column(ForeignKey("proposals.id"))
+    # One commitment per proposal version row (unique index from migration 0004). One per
+    # proposal family is enforced in routers/proposals.py.
+    proposal_id: Mapped[str] = mapped_column(ForeignKey("proposals.id"), unique=True, index=True)
     amount_minor: Mapped[int] = mapped_column(Integer)
     status: Mapped[str] = mapped_column(String(20), default="PENDING")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -505,13 +528,14 @@ class FinanceLedger(Base):
     """Append-only ledger of confirmed financial transactions."""
 
     __tablename__ = "finance_ledger"
+    __table_args__ = (UniqueConstraint("idempotency_key", name="uq_finance_ledger_idempotency_key"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     opportunity_id: Mapped[str] = mapped_column(ForeignKey("opportunities.id"), index=True)
     ngo_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), index=True)
     amount_minor: Mapped[int] = mapped_column(Integer)
     transaction_type: Mapped[str] = mapped_column(String(20))
-    idempotency_key: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    idempotency_key: Mapped[str] = mapped_column(String(64))
     recorded_by_user_id: Mapped[str] = mapped_column(ForeignKey("users.id"))
     recorded_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     correlation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -590,6 +614,7 @@ class ProposalTimeline(Base):
     """Tracks activity and deadlines on a proposal."""
 
     __tablename__ = "proposal_timelines"
+    __table_args__ = (Index("ix_proposal_timelines_proposal_id", "proposal_id", unique=True),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     proposal_id: Mapped[str] = mapped_column(ForeignKey("proposals.id"), unique=True)
@@ -609,7 +634,7 @@ class ProposalEscalation(Base):
     reason: Mapped[str] = mapped_column(String(100))
     escalated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     admin_notes: Mapped[str | None] = mapped_column(Text, nullable=True)
-    status: Mapped[str] = mapped_column(String(20), default="PENDING")
+    status: Mapped[str] = mapped_column(String(20), default="PENDING", index=True)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
@@ -675,7 +700,7 @@ class CampaignMilestone(Base):
     """Trackable milestone within a campaign."""
 
     __tablename__ = "campaign_milestones"
-    __table_args__ = (UniqueConstraint("campaign_id", "sequence_num", name="uq_milestone_campaign_sequence"),)
+    __table_args__ = (UniqueConstraint("campaign_id", "sequence_num", name="campaign_milestones_campaign_id_sequence_num_key"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     campaign_id: Mapped[str] = mapped_column(ForeignKey("campaigns.id"), index=True)
@@ -733,7 +758,7 @@ class CampaignReview(Base):
     """AI + Admin review of campaign before approval."""
 
     __tablename__ = "campaign_reviews"
-    __table_args__ = (UniqueConstraint("campaign_id", name="uq_review_campaign_id"),)
+    __table_args__ = (UniqueConstraint("campaign_id", name="campaign_reviews_campaign_id_key"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     campaign_id: Mapped[str] = mapped_column(ForeignKey("campaigns.id"), unique=True, index=True)
@@ -780,7 +805,7 @@ class EmailQueue(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     recipient_email: Mapped[str] = mapped_column(String(255), index=True)
-    recipient_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    recipient_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     event_type: Mapped[str] = mapped_column(String(50), index=True)
     subject: Mapped[str] = mapped_column(String(255))
     html_body: Mapped[str] = mapped_column(Text)
@@ -802,7 +827,7 @@ class NotificationPreferences(Base):
     __table_args__ = (UniqueConstraint("user_id", name="uq_notification_preferences_user_id"),)
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    user_id: Mapped[str] = mapped_column(ForeignKey("users.id"), unique=True, index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
     donation_received: Mapped[str] = mapped_column(String(20), default="INSTANT")
     milestone_reached: Mapped[str] = mapped_column(String(20), default="INSTANT")
     campaign_published: Mapped[str] = mapped_column(String(20), default="INSTANT")
@@ -840,9 +865,10 @@ class SentEmail(Base):
     __tablename__ = "sent_emails"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    email_queue_id: Mapped[str | None] = mapped_column(ForeignKey("email_queue.id"), nullable=True)
+    # A plain column in migration 0008, not a foreign key.
+    email_queue_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     recipient_email: Mapped[str] = mapped_column(String(255))
-    recipient_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True, index=True)
+    recipient_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     event_type: Mapped[str] = mapped_column(String(50), index=True)
     subject: Mapped[str] = mapped_column(String(255))
     opened: Mapped[bool] = mapped_column(default=False)
@@ -953,7 +979,7 @@ class RiskScore(Base):
     __tablename__ = "risk_scores"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), index=True)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
     score_type: Mapped[str] = mapped_column(String(20))  # "NGO" or "DONOR"
     score_value: Mapped[int] = mapped_column(Integer)  # 0-100
     factors: Mapped[dict] = mapped_column(JSON)  # {"verification": 30, "completion_rate": 20, ...}
@@ -969,12 +995,12 @@ class AnomalyFlag(Base):
     __tablename__ = "anomaly_flags"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), index=True)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
     flag_type: Mapped[str] = mapped_column(String(50))  # "DUPLICATE_ACCOUNT", "UNUSUAL_DONATION", etc.
     severity: Mapped[str] = mapped_column(String(20))  # "LOW", "MEDIUM", "HIGH", "CRITICAL"
     details: Mapped[dict] = mapped_column(JSON)  # Context-specific data
     reasoning: Mapped[str | None] = mapped_column(Text, nullable=True)
-    acknowledged_by_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    acknowledged_by_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     acknowledged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
     correlation_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -987,15 +1013,15 @@ class SmartAlert(Base):
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
     alert_type: Mapped[str] = mapped_column(String(50))  # "INACTIVE_NGO", "CHURN_RISK", etc.
-    subject_org_id: Mapped[str | None] = mapped_column(ForeignKey("organizations.id"), nullable=True, index=True)
-    subject_project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id"), nullable=True, index=True)
+    subject_org_id: Mapped[str | None] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), nullable=True, index=True)
+    subject_project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=True, index=True)
     message: Mapped[str] = mapped_column(String(500))
     priority: Mapped[str] = mapped_column(String(20))  # "LOW", "MEDIUM", "HIGH", "URGENT"
     recommended_action: Mapped[str | None] = mapped_column(String(500), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     dismissed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    dismissed_by_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id"), nullable=True)
+    dismissed_by_user_id: Mapped[str | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
 
 
 class ChurnPrediction(Base):
@@ -1004,7 +1030,7 @@ class ChurnPrediction(Base):
     __tablename__ = "churn_predictions"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id"), index=True)
+    org_id: Mapped[str] = mapped_column(ForeignKey("organizations.id", ondelete="CASCADE"), index=True)
     org_type: Mapped[str] = mapped_column(String(20))  # "DONOR" or "NGO"
     churn_risk_score: Mapped[int] = mapped_column(Integer)  # 0-100: % likelihood inactive in 90 days
     factors: Mapped[dict] = mapped_column(JSON)  # Engagement trend, behavior changes, cohort comparison
@@ -1020,7 +1046,7 @@ class CampaignPrediction(Base):
     __tablename__ = "campaign_predictions"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), index=True)
     success_probability: Mapped[float] = mapped_column(Integer)  # Stored as 0-100 (multiply by 100 to use)
     reasoning: Mapped[dict] = mapped_column(JSON)  # Historical rate, sector demand, comparables
     confidence: Mapped[str] = mapped_column(String(20))  # "LOW", "MEDIUM", "HIGH"
