@@ -1,9 +1,29 @@
+import hashlib
+import hmac
+import json
+
 from sqlalchemy import select, update
 
 from app.db import SessionLocal
 from app.models import SessionRecord, User
 
 PASSWORD = "correct-horse-battery"
+WEBHOOK_SECRET = "test-webhook-secret"
+
+
+def post_webhook(client, event: dict, secret: str | None = WEBHOOK_SECRET, signature: str | None = None):
+    """POST a Razorpay webhook body, signed with `secret` the way Razorpay signs it.
+
+    Pass `signature` to send that header value instead, or secret=None with no
+    signature to send the request unsigned.
+    """
+    body = json.dumps(event).encode()
+    headers = {"Content-Type": "application/json"}
+    if signature is None and secret is not None:
+        signature = hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
+    if signature is not None:
+        headers["X-Razorpay-Signature"] = signature
+    return client.post("/payments/webhook", content=body, headers=headers)
 
 
 def register(client, email: str, name: str = "Test User") -> dict:

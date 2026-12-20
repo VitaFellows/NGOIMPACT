@@ -4,7 +4,8 @@ from sqlalchemy import select
 
 from app.db import SessionLocal
 from app.models import Campaign, EmailQueue, Organization, SentEmail, TaxReceipt
-from tests.helpers import auth, login, make_platform_admin, user_token
+from app.routers import payments
+from tests.helpers import WEBHOOK_SECRET, auth, login, make_platform_admin, post_webhook, user_token
 
 PDF = b"%PDF-1.7\n% pan card scan\n" + b"0" * 200
 VALID_PAN = "ABCDE1234F"
@@ -129,7 +130,8 @@ def test_initiate_links_the_payment_to_the_logged_in_donor(client):
         assert payment.donor_user_id == donor_user.id
 
 
-def test_webhook_payment_authorized_also_triggers_confirmation_email(client):
+def test_webhook_payment_authorized_also_triggers_confirmation_email(client, monkeypatch):
+    monkeypatch.setattr(payments, "RAZORPAY_WEBHOOK_SECRET", WEBHOOK_SECRET)
     donor = user_token(client, "donor@example.com")
     _, campaign_id = _ngo_with_campaign(client)
 
@@ -141,9 +143,9 @@ def test_webhook_payment_authorized_also_triggers_confirmation_email(client):
     order_id = r.json()["order_id"]
     payment_id = r.json()["payment_id"]
 
-    webhook = client.post(
-        "/payments/webhook",
-        json={"event": "payment.authorized", "payload": {"order_id": {"id": order_id}, "payment_id": {"id": "pay_mock_1"}}},
+    webhook = post_webhook(
+        client,
+        {"event": "payment.authorized", "payload": {"order_id": {"id": order_id}, "payment_id": {"id": "pay_mock_1"}}},
     )
     assert webhook.status_code == 200
 
@@ -152,9 +154,9 @@ def test_webhook_payment_authorized_also_triggers_confirmation_email(client):
         assert len(sent) == 1
 
     # A duplicate webhook delivery for an already-completed payment must not double-send.
-    webhook2 = client.post(
-        "/payments/webhook",
-        json={"event": "payment.authorized", "payload": {"order_id": {"id": order_id}, "payment_id": {"id": "pay_mock_1"}}},
+    webhook2 = post_webhook(
+        client,
+        {"event": "payment.authorized", "payload": {"order_id": {"id": order_id}, "payment_id": {"id": "pay_mock_1"}}},
     )
     assert webhook2.status_code == 200
     with SessionLocal() as db:

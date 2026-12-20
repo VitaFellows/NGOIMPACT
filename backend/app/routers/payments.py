@@ -5,7 +5,7 @@ import hmac
 import os
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -24,6 +24,30 @@ router = APIRouter(prefix="/payments", tags=["payments"])
 # Razorpay configuration
 RAZORPAY_KEY_ID = os.getenv("RAZORPAY_KEY_ID")
 RAZORPAY_KEY_SECRET = os.getenv("RAZORPAY_KEY_SECRET")
+# The secret set on the webhook in the Razorpay dashboard (not the API key secret).
+# Unset means no gateway delivers webhooks to this deployment, so the webhook is refused.
+RAZORPAY_WEBHOOK_SECRET = os.getenv("RAZORPAY_WEBHOOK_SECRET")
+
+
+async def _require_razorpay_webhook_signature(
+    request: Request,
+    x_razorpay_signature: str | None = Header(default=None),
+) -> None:
+    """Accept a webhook only if Razorpay signed it.
+
+    Razorpay sends X-Razorpay-Signature: the hex HMAC-SHA256 of the raw request body,
+    keyed with the webhook secret. FastAPI caches the body it parses into the payload,
+    so the bytes checked here are the bytes the handler acts on.
+    """
+    if not RAZORPAY_WEBHOOK_SECRET:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "Payment webhooks are not configured")
+    if not x_razorpay_signature:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Missing webhook signature")
+    body = await request.body()
+    expected = hmac.new(RAZORPAY_WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
+    # Compare bytes: header values arrive latin-1 decoded, and compare_digest rejects non-ASCII str.
+    if not hmac.compare_digest(expected.encode("ascii"), x_razorpay_signature.encode("latin-1")):
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid webhook signature")
 
 
 
@@ -191,12 +215,12 @@ def verify_payment(
     )
 
 
-@router.post("/webhook")
+@router.post("/webhook", dependencies=[Depends(_require_razorpay_webhook_signature)])
 def payment_webhook(
     payload: PaymentWebhookIn,
     db: Session = Depends(get_db),
 ) -> dict:
-    """Handle Razorpay webhook events."""
+    """Handle Razorpay webhook events. Only signed deliveries reach this body."""
     event = payload.event
 
     if event == "payment.authorized":
@@ -231,7 +255,9 @@ def payment_webhook(
             Payment.gateway_order_id == order_id
         ).first()
 
-        if payment:
+        # A completed payment stays completed: a late or replayed failure must not undo it,
+        # since a later payment.authorized would then credit the campaign a second time.
+        if payment and payment.status != "COMPLETED":
             payment.status = "FAILED"
             payment.error_message = error.get("description", "Payment failed")
             db.commit()
