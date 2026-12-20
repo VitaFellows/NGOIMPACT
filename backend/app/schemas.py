@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
 
+from app.domain.money import MAX_DONATION_MINOR
 from app.models import DocumentType, OrgType, ProfileStatus, ProjectStatus, ReviewStatus, Role, VerificationStatus
 
 
@@ -382,7 +383,13 @@ class DonationIn(BaseModel):
     donor_name: str = Field(min_length=1, max_length=200)
     donor_email: EmailStr
     billing_address: BillingAddressIn
-    amount: Decimal = Field(gt=0, max_digits=12, decimal_places=2, description="Amount in whole currency units, e.g. rupees")
+    amount: Decimal = Field(
+        gt=0,
+        le=Decimal(MAX_DONATION_MINOR) / 100,
+        max_digits=12,
+        decimal_places=2,
+        description="Amount in whole currency units, e.g. rupees",
+    )
     currency: str = Field(default="INR", min_length=3, max_length=3)
     project_id: str | None = Field(default=None)
     message: str | None = Field(default=None, max_length=500)
@@ -893,7 +900,7 @@ class CampaignDonationIn(BaseModel):
     donation_type_id: str
     donor_name: str = Field(min_length=2, max_length=200)
     donor_email: EmailStr
-    amount: int = Field(gt=0)
+    amount: int = Field(gt=0, le=MAX_DONATION_MINOR, description="Integer minor units (paise)")
     currency: str = Field(default="INR", min_length=3, max_length=3)
     message: str | None = Field(default=None, max_length=500)
     is_anonymous: bool = False
@@ -1069,7 +1076,7 @@ class PaymentInitiateIn(BaseModel):
     campaign_id: str
     donor_name: str
     donor_email: EmailStr
-    amount_minor: int = Field(gt=0)  # Amount in paise
+    amount_minor: int = Field(gt=0, le=MAX_DONATION_MINOR)  # Amount in paise
     is_recurring: bool = Field(default=False)
     recurring_frequency: str | None = Field(default=None, pattern="^(MONTHLY|QUARTERLY|YEARLY)$")
 
@@ -1114,7 +1121,7 @@ class RecurringDonationIn(BaseModel):
     campaign_id: str
     donor_name: str
     donor_email: EmailStr
-    amount_minor: int = Field(gt=0)
+    amount_minor: int = Field(gt=0, le=MAX_DONATION_MINOR)  # Per instalment, in paise
     frequency: str = Field(pattern="^(MONTHLY|QUARTERLY|YEARLY)$")
 
 

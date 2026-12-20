@@ -1,7 +1,7 @@
 from sqlalchemy import select
 
 from app.db import SessionLocal
-from app.models import AuditEvent
+from app.models import AuditEvent, Organization, VerificationStatus
 from tests.helpers import auth, login, make_platform_admin, user_token
 
 BILLING = {
@@ -64,19 +64,60 @@ def test_anonymous_donation_succeeds_and_is_recorded(client):
     assert org_view.status_code == 200 and len(org_view.json()) == 1
 
 
+UNAVAILABLE = {"detail": "This NGO is not available for donations"}
+
+
 def test_donation_to_unverified_ngo_is_rejected(client):
     token = user_token(client, "owner@ngo.org")
     org = _create_org(client, token)
     r = client.post(f"/public/ngos/{org}/donations", json=GOOD_DONATION)
-    assert r.status_code == 422
-    assert "not yet verified" in r.json()["detail"]
+    assert r.status_code == 404
+    assert r.json() == UNAVAILABLE
 
 
 def test_donation_to_csr_organization_is_rejected(client):
     token = user_token(client, "csr@foundation.org")
     org = _create_org(client, token, org_type="CSR", name="Acme Foundation")
     r = client.post(f"/public/ngos/{org}/donations", json=GOOD_DONATION)
-    assert r.status_code == 422
+    assert r.status_code == 404
+    assert r.json() == UNAVAILABLE
+
+
+def test_every_reason_an_org_cannot_take_donations_gives_the_same_answer(client):
+    """No status or wording difference reveals whether an org exists, is an NGO, is verified or is published."""
+    owner = user_token(client, "owner@ngo.org")
+    unverified = _create_org(client, owner)
+    csr_owner = user_token(client, "csr@foundation.org")
+    csr = _create_org(client, csr_owner, org_type="CSR", name="Acme Foundation")
+    unpublished_owner = user_token(client, "owner@unpublished.org")
+    unpublished = _create_org(client, unpublished_owner, name="Quiet Trust")
+    _approve(client, unpublished)
+    rejected_owner = user_token(client, "owner@rejected.org")
+    rejected = _create_org(client, rejected_owner, name="Rejected Trust")
+    with SessionLocal() as db:
+        db.get(Organization, rejected).verification_status = VerificationStatus.REJECTED
+        db.commit()
+
+    answers = []
+    for org in ("00000000-0000-0000-0000-000000000000", csr, unverified, unpublished, rejected):
+        r = client.post(f"/public/ngos/{org}/donations", json=GOOD_DONATION)
+        answers.append((r.status_code, r.json()))
+    assert answers == [(404, UNAVAILABLE)] * 5
+
+    with SessionLocal() as db:
+        received = select(AuditEvent).where(
+            AuditEvent.action == "donation.received", AuditEvent.org_id.in_([csr, unverified, unpublished, rejected])
+        )
+        assert db.scalars(received).all() == []
+
+
+def test_donation_above_the_single_donation_ceiling_is_refused(client):
+    _, org = _verified_published_ngo(client)
+    over = client.post(f"/public/ngos/{org}/donations", json={**GOOD_DONATION, "amount": "1000000.01"})
+    assert over.status_code == 422
+    at_ceiling = client.post(f"/public/ngos/{org}/donations", json={**GOOD_DONATION, "amount": "1000000.00"})
+    assert at_ceiling.status_code == 201, at_ceiling.text
+    assert at_ceiling.json()["amount_minor"] == 100_000_000
 
 
 def test_zero_or_negative_amount_rejected(client):

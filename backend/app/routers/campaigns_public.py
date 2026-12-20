@@ -20,6 +20,7 @@ from app.models import (
     Organization,
     User,
 )
+from app.ratelimit import rate_limit_by_ip
 from app.schemas import (
     PublicCampaignOut,
     CampaignMilestoneOut,
@@ -29,6 +30,10 @@ from app.schemas import (
 )
 
 router = APIRouter(tags=["campaigns-public"])
+
+# Anonymous donation records are cheap to create; cap how many one address can create.
+_donation_rate_limit = rate_limit_by_ip("campaign_donation", limit=20, window_seconds=600)
+
 
 def _public_campaign_select():
     """Campaigns the public may see: a public status, from an NGO that is itself public."""
@@ -188,7 +193,19 @@ def get_campaign_impact(
 
 
 # Donation Creation
-@router.post("/campaigns/{campaign_id}/donate", response_model=CampaignDonationOut, status_code=status.HTTP_201_CREATED)
+def _check_currency(campaign: Campaign, payload: CampaignDonationIn) -> None:
+    if payload.currency.upper() != campaign.currency:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, f"This campaign accepts donations in {campaign.currency} only"
+        )
+
+
+@router.post(
+    "/campaigns/{campaign_id}/donate",
+    response_model=CampaignDonationOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(_donation_rate_limit)],
+)
 def create_donation(
     campaign_id: str,
     payload: CampaignDonationIn,
@@ -200,6 +217,10 @@ def create_donation(
     This sits on the public campaigns router, so it accepts unauthenticated calls too
     (consistent with the org-level donate endpoint in app.routers.donations) -- a bearer
     token attributes the donation to the signed-in donor, its absence does not block it.
+
+    The record is a PENDING pledge: no money has moved, so it does not change the campaign's
+    public amount_raised or donation_count. Those move only when a payment completes
+    (app.routers.payments). Nothing completes a campaign donation record today.
     """
     campaign = db.get(Campaign, campaign_id)
     if campaign is None or campaign.status != "LIVE":
@@ -209,6 +230,7 @@ def create_donation(
     donation_type = db.get(DonationType, payload.donation_type_id)
     if not donation_type or donation_type.campaign_id != campaign_id or not donation_type.is_available:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid donation type")
+    _check_currency(campaign, payload)
 
     # Create donation record
     donation = CampaignDonation(
@@ -222,15 +244,10 @@ def create_donation(
         currency=payload.currency.upper(),
         message=payload.message.strip() if payload.message else None,
         is_anonymous=payload.is_anonymous or user is None,
-        status="PENDING",  # Will move to COMPLETED after payment
+        status="PENDING",  # Unpaid: counted in campaign totals only through a completed payment
     )
     db.add(donation)
     db.flush()
-
-    # Update campaign stats
-    campaign.donation_count += 1
-    if donation.type == "CASH":
-        campaign.amount_raised += payload.amount
 
     record_audit(
         db,
@@ -245,13 +262,19 @@ def create_donation(
     return _donation_out(donation)
 
 
-@router.post("/campaigns/{campaign_id}/donate-anonymous", response_model=CampaignDonationOut, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/campaigns/{campaign_id}/donate-anonymous",
+    response_model=CampaignDonationOut,
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(_donation_rate_limit)],
+)
 def create_anonymous_donation(
     campaign_id: str,
     payload: CampaignDonationIn,
     db: Session = Depends(get_db),
 ) -> CampaignDonationOut:
-    """Create a donation without logging in."""
+    """Create a donation without logging in. A PENDING pledge, like create_donation: it
+    leaves the campaign's amount_raised and donation_count unchanged."""
     campaign = db.get(Campaign, campaign_id)
     if campaign is None or campaign.status != "LIVE":
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Campaign not found")
@@ -260,6 +283,7 @@ def create_anonymous_donation(
     donation_type = db.get(DonationType, payload.donation_type_id)
     if not donation_type or donation_type.campaign_id != campaign_id or not donation_type.is_available:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid donation type")
+    _check_currency(campaign, payload)
 
     # Create donation record
     donation = CampaignDonation(
@@ -273,14 +297,10 @@ def create_anonymous_donation(
         currency=payload.currency.upper(),
         message=payload.message.strip() if payload.message else None,
         is_anonymous=True,
-        status="PENDING",
+        status="PENDING",  # Unpaid: counted in campaign totals only through a completed payment
     )
     db.add(donation)
     db.flush()
-
-    campaign.donation_count += 1
-    if donation.type == "CASH":
-        campaign.amount_raised += payload.amount
 
     record_audit(
         db,
