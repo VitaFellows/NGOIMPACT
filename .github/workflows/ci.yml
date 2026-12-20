@@ -31,7 +31,8 @@ jobs:
     env:
       # Tests refuse any database not named vitainspire_test.
       VITA_DATABASE_URL: postgresql+psycopg://vita:vita@localhost:5432/vitainspire_test
-      VITA_STORAGE_DIR: ${{ runner.temp }}/vita-storage
+      # The runner context is not available in job-level env, so use a fixed temp path.
+      VITA_STORAGE_DIR: /tmp/vita-storage
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -40,6 +41,7 @@ jobs:
           cache: pip
           cache-dependency-path: backend/pyproject.toml
       - run: pip install -e ".[dev]"
+      - run: mkdir -p "$VITA_STORAGE_DIR"
       - name: Tests
         run: python -m pytest -q
       - name: Models and migrations agree
