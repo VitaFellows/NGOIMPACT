@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.audit import record_audit
 from app.db import get_db
-from app.deps import get_current_user_optional
+from app.deps import get_current_user, get_current_user_optional
 from app.domain.receipts import send_payment_confirmation_and_certificate
 from app.models import Campaign, Payment, RecurringDonation, User
 from app.schemas import (
@@ -421,6 +421,8 @@ def create_recurring_donation(
     # Create recurring donation record
     recurring = RecurringDonation(
         campaign_id=payload.campaign_id,
+        # Links the subscription to the signed-in donor, who alone may pause, resume or cancel it.
+        donor_user_id=actor.id if actor else None,
         donor_name=payload.donor_name,
         donor_email=payload.donor_email,
         amount_minor=payload.amount_minor,
@@ -468,15 +470,29 @@ def create_recurring_donation(
     )
 
 
+def _manageable_recurring_or_404(db: Session, recurring_id: str, actor: User) -> RecurringDonation:
+    """Load a recurring donation the actor may change, or 404.
+
+    Only the donor who set it up (donor_user_id) may change it, plus platform admins: the
+    support path for subscriptions created without an account, which have no donor_user_id.
+    Email is not proof of ownership (it is unverified), so it is never matched. Anyone else
+    gets the same 404 as for an unknown id, so ids reveal nothing.
+    """
+    recurring = db.get(RecurringDonation, recurring_id)
+    is_donor = recurring is not None and recurring.donor_user_id is not None and recurring.donor_user_id == actor.id
+    if recurring is None or not (is_donor or actor.is_platform_admin):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Recurring donation not found")
+    return recurring
+
+
 @router.post("/recurring/{recurring_id}/pause")
 def pause_recurring_donation(
     recurring_id: str,
+    actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> RecurringDonationOut:
-    """Pause a recurring donation."""
-    recurring = db.get(RecurringDonation, recurring_id)
-    if recurring is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Recurring donation not found")
+    """Pause a recurring donation. Donor or platform admin only."""
+    recurring = _manageable_recurring_or_404(db, recurring_id, actor)
 
     if recurring.status != "ACTIVE":
         raise HTTPException(status.HTTP_409_CONFLICT, "Recurring donation is not active")
@@ -504,12 +520,11 @@ def pause_recurring_donation(
 @router.post("/recurring/{recurring_id}/resume")
 def resume_recurring_donation(
     recurring_id: str,
+    actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> RecurringDonationOut:
-    """Resume a paused recurring donation."""
-    recurring = db.get(RecurringDonation, recurring_id)
-    if recurring is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Recurring donation not found")
+    """Resume a paused recurring donation. Donor or platform admin only."""
+    recurring = _manageable_recurring_or_404(db, recurring_id, actor)
 
     if recurring.status != "PAUSED":
         raise HTTPException(status.HTTP_409_CONFLICT, "Recurring donation is not paused")
@@ -537,13 +552,11 @@ def resume_recurring_donation(
 @router.post("/recurring/{recurring_id}/cancel")
 def cancel_recurring_donation(
     recurring_id: str,
-    actor: User | None = Depends(get_current_user_optional),
+    actor: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> RecurringDonationOut:
-    """Cancel a recurring donation."""
-    recurring = db.get(RecurringDonation, recurring_id)
-    if recurring is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Recurring donation not found")
+    """Cancel a recurring donation. Donor or platform admin only."""
+    recurring = _manageable_recurring_or_404(db, recurring_id, actor)
 
     if recurring.status == "CANCELLED":
         raise HTTPException(status.HTTP_409_CONFLICT, "Recurring donation is already cancelled")
@@ -558,7 +571,7 @@ def cancel_recurring_donation(
         action="recurring_donation.cancelled",
         resource_type="recurring_donation",
         resource_id=recurring.id,
-        actor_user_id=actor.id if actor else None,
+        actor_user_id=actor.id,
         org_id=campaign.ngo_id if campaign else None,
         details={"subscription_id": recurring.gateway_subscription_id},
     )
